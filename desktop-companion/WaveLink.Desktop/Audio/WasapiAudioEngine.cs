@@ -210,8 +210,9 @@ public sealed class WasapiAudioEngine : IDisposable
     private static byte[] ConvertToTargetPcm16(byte[] buffer, int bytesRecorded, WaveFormat wf)
     {
         int srcChannels = Math.Max(1, wf.Channels);
+        var ieeeFloatGuid = new Guid("00000003-0000-0010-8000-00aa00389b71");
         bool isFloat = wf.Encoding == WaveFormatEncoding.IeeeFloat ||
-                       (wf is WaveFormatExtensible ext && ext.SubFormat == NAudio.MediaFoundation.MediaSubtypes.MFAudioFormat_Float);
+                       (wf is WaveFormatExtensible ext && ext.SubFormat == ieeeFloatGuid);
 
         int bytesPerSample = wf.BitsPerSample / 8;
         int frameBytes = bytesPerSample * srcChannels;
