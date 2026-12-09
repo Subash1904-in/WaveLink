@@ -59,7 +59,7 @@ fun CompanionGuideSheet(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "Native C# .NET 8 WPF + WASAPI",
+                        text = "Native C# .NET 8 WPF + WASAPI & Bluetooth",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -79,25 +79,25 @@ fun CompanionGuideSheet(
             GuideStepCard(
                 step = "01",
                 title = "Launch WaveLink Desktop on Windows 10/11",
-                body = "Run the bundled C# .NET 8 project in desktop-companion/WaveLink.Desktop via Visual Studio or 'dotnet run'. It binds WASAPI loopback directly without virtual audio cables."
+                body = "Run WaveLink.Desktop.exe (or 'dotnet run' in desktop-companion/WaveLink.Desktop). It binds both WASAPI loopback capture and Windows speaker output automatically."
             )
 
             GuideStepCard(
                 step = "02",
-                title = "Same Wi-Fi & Firewall Ports",
-                body = "Ensure your Windows PC and Android phone share the same local Wi-Fi (5 GHz recommended). Allow UDP 49200 / 49202 and TCP 49201 through Windows Defender Firewall if prompted."
+                title = "Wi-Fi Mode (Lowest Latency)",
+                body = "Connect both devices to the same Wi-Fi (5 GHz recommended). Allow UDP 49200 / 49202 and TCP 49201 in Windows Defender Firewall, then pair via Auto LAN or Scan QR."
             )
 
             GuideStepCard(
                 step = "03",
-                title = "Instant QR or Auto-Discovery Pairing",
-                body = "Your PC appears automatically under Auto LAN, or tap Scan QR and point your camera at the QR code on the WaveLink Desktop dashboard."
+                title = "Bluetooth Mode (Router-Free)",
+                body = "Pair your phone and PC once in Windows & Android Bluetooth settings, toggle the transport pill to BT, tap Pair PC, and enter the 6-digit PIN shown on WaveLink Desktop."
             )
 
             GuideStepCard(
                 step = "04",
-                title = "Sub-20ms Tuning",
-                body = "Start with the Low (20ms) buffer preset for gaming and video. Switch to Ultra (10ms) on strong 5 GHz Wi-Fi, or Balanced/Stable on congested networks."
+                title = "Bidirectional Audio (PC ↔ Phone)",
+                body = "Use PC → Phone to turn your phone into wireless PC speakers/headphones, or switch to Phone → PC to play Android app media audio or mic through your PC speakers."
             )
         }
     }

@@ -17,6 +17,8 @@ public sealed class WasapiAudioEngine : IDisposable
     private readonly MMDeviceEnumerator _enumerator = new();
     private MMDevice? _activeDevice;
     private WasapiLoopbackCapture? _capture;
+    private WasapiOut? _speakerOut;
+    private BufferedWaveProvider? _playbackBuffer;
     private readonly object _captureLock = new();
 
     private readonly byte[] _pcmAccumulator = new byte[PcmBytesPerPacket * 8];
@@ -89,7 +91,9 @@ public sealed class WasapiAudioEngine : IDisposable
         lock (_captureLock)
         {
             var wasCapturing = _capture != null;
+            var wasPlaying = _speakerOut != null;
             StopCaptureLocked();
+            StopSpeakerPlaybackLocked();
             UnhookVolumeLocked();
 
             _activeDevice = _enumerator.GetDevice(deviceId);
@@ -100,6 +104,10 @@ public sealed class WasapiAudioEngine : IDisposable
             {
                 StartCaptureLocked();
             }
+            if (wasPlaying)
+            {
+                StartSpeakerPlaybackLocked();
+            }
         }
     }
 
@@ -107,6 +115,7 @@ public sealed class WasapiAudioEngine : IDisposable
     {
         lock (_captureLock)
         {
+            StopSpeakerPlaybackLocked();
             StartCaptureLocked();
         }
     }
@@ -117,6 +126,38 @@ public sealed class WasapiAudioEngine : IDisposable
         {
             StopCaptureLocked();
         }
+    }
+
+    public void StartSpeakerPlayback()
+    {
+        lock (_captureLock)
+        {
+            StopCaptureLocked();
+            StartSpeakerPlaybackLocked();
+        }
+    }
+
+    public void StopSpeakerPlayback()
+    {
+        lock (_captureLock)
+        {
+            StopSpeakerPlaybackLocked();
+        }
+    }
+
+    public void FeedIncomingAudioPacket(byte[] packet, int length)
+    {
+        if (length <= HeaderBytes) return;
+        if (packet[0] != (byte)'W' || packet[1] != (byte)'L' || packet[2] != (byte)'A' || packet[3] != (byte)'K')
+        {
+            return;
+        }
+        bool isSilence = (packet[19] & 0x01) != 0;
+        if (isSilence) return;
+
+        var buf = _playbackBuffer;
+        if (buf == null) return;
+        buf.AddSamples(packet, HeaderBytes, length - HeaderBytes);
     }
 
     private void StartCaptureLocked()
@@ -144,6 +185,38 @@ public sealed class WasapiAudioEngine : IDisposable
         finally
         {
             _capture = null;
+        }
+    }
+
+    private void StartSpeakerPlaybackLocked()
+    {
+        if (_speakerOut != null || _activeDevice == null) return;
+        var waveFormat = new WaveFormat(TargetSampleRate, 16, TargetChannels);
+        _playbackBuffer = new BufferedWaveProvider(waveFormat)
+        {
+            BufferDuration = TimeSpan.FromMilliseconds(240),
+            DiscardOnBufferOverflow = true
+        };
+        _speakerOut = new WasapiOut(_activeDevice, AudioClientShareMode.Shared, false, 25);
+        _speakerOut.Init(_playbackBuffer);
+        _speakerOut.Play();
+    }
+
+    private void StopSpeakerPlaybackLocked()
+    {
+        if (_speakerOut == null) return;
+        try
+        {
+            _speakerOut.Stop();
+            _speakerOut.Dispose();
+        }
+        catch
+        {
+        }
+        finally
+        {
+            _speakerOut = null;
+            _playbackBuffer = null;
         }
     }
 
@@ -221,7 +294,6 @@ public sealed class WasapiAudioEngine : IDisposable
         int srcFrames = bytesRecorded / frameBytes;
         if (srcFrames == 0) return Array.Empty<byte>();
 
-        // Decode source frames into stereo float [-1, 1]
         var stereo = new float[srcFrames * 2];
         for (int f = 0; f < srcFrames; f++)
         {
@@ -234,7 +306,6 @@ public sealed class WasapiAudioEngine : IDisposable
             stereo[f * 2 + 1] = right;
         }
 
-        // Fast linear resample if source sample rate differs from 48 kHz
         float[] resampled;
         int outFrames;
         if (wf.SampleRate == TargetSampleRate)
@@ -292,6 +363,7 @@ public sealed class WasapiAudioEngine : IDisposable
         lock (_captureLock)
         {
             StopCaptureLocked();
+            StopSpeakerPlaybackLocked();
             UnhookVolumeLocked();
         }
         _enumerator.Dispose();

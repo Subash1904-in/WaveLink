@@ -26,6 +26,12 @@ class AudioStreamService : Service() {
         const val ACTION_MUTE = "com.example.action.MUTE_WINDOWS"
         const val ACTION_DISCONNECT = "com.example.action.DISCONNECT"
         const val EXTRA_HOST_NAME = "extra_host_name"
+        const val EXTRA_FGS_MODE = "extra_fgs_mode"
+        const val EXTRA_DIRECTION_LABEL = "extra_direction_label"
+
+        const val MODE_MEDIA_PLAYBACK = "MEDIA_PLAYBACK"
+        const val MODE_MICROPHONE = "MICROPHONE"
+        const val MODE_MEDIA_PROJECTION = "MEDIA_PROJECTION"
     }
 
     private var wifiLock: WifiManager.WifiLock? = null
@@ -43,16 +49,28 @@ class AudioStreamService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 currentHostName = intent.getStringExtra(EXTRA_HOST_NAME) ?: currentHostName
+                val mode = intent.getStringExtra(EXTRA_FGS_MODE) ?: MODE_MEDIA_PLAYBACK
+                val dirLabel = intent.getStringExtra(EXTRA_DIRECTION_LABEL) ?: "Streaming Windows audio at 48 kHz PCM"
                 acquireLocks()
-                val notification = buildNotification(currentHostName)
+                val notification = buildNotification(currentHostName, dirLabel)
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                    )
+                    val fgsType = when (mode) {
+                        MODE_MEDIA_PROJECTION -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        MODE_MICROPHONE -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        } else {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                        }
+                        else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    }
+                    startForeground(NOTIFICATION_ID, notification, fgsType)
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
+                }
+
+                if (mode == MODE_MEDIA_PROJECTION) {
+                    WaveSessionManager.getInstance(this).onProjectionForegroundReady()
                 }
             }
 
@@ -122,7 +140,7 @@ class AudioStreamService : Service() {
         }
     }
 
-    private fun buildNotification(hostName: String): Notification {
+    private fun buildNotification(hostName: String, contentText: String): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -147,7 +165,7 @@ class AudioStreamService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("WaveLink • $hostName")
-            .setContentText("Streaming Windows audio at 48 kHz PCM")
+            .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)

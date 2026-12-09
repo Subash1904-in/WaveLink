@@ -1,8 +1,11 @@
 package com.example.ui.sheets
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -30,6 +33,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.BluetoothSearching
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -67,7 +72,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
+import com.example.model.BluetoothDeviceItem
 import com.example.model.DiscoveredHost
+import com.example.model.TransportMode
 import com.example.ui.theme.WaveTelemetryText
 import com.example.viewmodel.PairingTab
 import com.google.zxing.BarcodeFormat
@@ -81,15 +88,21 @@ import java.util.concurrent.Executors
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PairingSheet(
+    transportMode: TransportMode,
     activeTab: PairingTab,
     discoveredHosts: List<DiscoveredHost>,
+    bondedBluetoothDevices: List<BluetoothDeviceItem>,
+    hasBluetoothPermission: Boolean,
+    isBluetoothEnabled: Boolean,
     isScanning: Boolean,
     errorMessage: String?,
     onSelectTab: (PairingTab) -> Unit,
     onRefreshDiscovery: () -> Unit,
     onPairHost: (DiscoveredHost, String) -> Unit,
+    onPairBluetooth: (BluetoothDeviceItem, String) -> Unit,
     onPairManual: (String, String, String) -> Unit,
     onQrScanned: (String) -> Boolean,
+    onBluetoothPermissionUpdated: () -> Unit,
     onOpenGuide: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -115,12 +128,16 @@ fun PairingSheet(
             ) {
                 Column {
                     Text(
-                        text = "Pair Windows PC",
+                        text = if (transportMode == TransportMode.BLUETOOTH) "Bluetooth PC Pairing" else "Pair Windows PC",
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "Connect over local Wi-Fi",
+                        text = if (transportMode == TransportMode.BLUETOOTH) {
+                            "Connect via Classic Bluetooth RFCOMM"
+                        } else {
+                            "Connect over local Wi-Fi"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -137,39 +154,6 @@ fun PairingSheet(
                 }
             }
 
-            // Tab Switcher
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.small)
-                    .background(MaterialTheme.colorScheme.background)
-                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small)
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                PairingTabPill(
-                    label = "Auto LAN",
-                    selected = activeTab == PairingTab.AUTO_DISCOVERY,
-                    testTag = "tab_auto_discovery",
-                    onClick = { onSelectTab(PairingTab.AUTO_DISCOVERY) },
-                    modifier = Modifier.weight(1f)
-                )
-                PairingTabPill(
-                    label = "Scan QR",
-                    selected = activeTab == PairingTab.QR_SCAN,
-                    testTag = "tab_qr_scan",
-                    onClick = { onSelectTab(PairingTab.QR_SCAN) },
-                    modifier = Modifier.weight(1f)
-                )
-                PairingTabPill(
-                    label = "Manual IP",
-                    selected = activeTab == PairingTab.MANUAL_IP,
-                    testTag = "tab_manual_ip",
-                    onClick = { onSelectTab(PairingTab.MANUAL_IP) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
             AnimatedVisibility(visible = !errorMessage.isNullOrBlank()) {
                 Text(
                     text = errorMessage ?: "",
@@ -183,22 +167,282 @@ fun PairingSheet(
                 )
             }
 
-            when (activeTab) {
-                PairingTab.AUTO_DISCOVERY -> AutoDiscoverySection(
-                    hosts = discoveredHosts,
-                    isScanning = isScanning,
+            if (transportMode == TransportMode.BLUETOOTH) {
+                BluetoothPairingSection(
+                    devices = bondedBluetoothDevices,
+                    hasPermission = hasBluetoothPermission,
+                    isBluetoothEnabled = isBluetoothEnabled,
                     onRefresh = onRefreshDiscovery,
-                    onPairHost = onPairHost,
-                    onOpenGuide = onOpenGuide
+                    onPermissionGranted = onBluetoothPermissionUpdated,
+                    onPairBluetooth = onPairBluetooth
                 )
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.background)
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    PairingTabPill(
+                        label = "Auto LAN",
+                        selected = activeTab == PairingTab.AUTO_DISCOVERY,
+                        testTag = "tab_auto_discovery",
+                        onClick = { onSelectTab(PairingTab.AUTO_DISCOVERY) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    PairingTabPill(
+                        label = "Scan QR",
+                        selected = activeTab == PairingTab.QR_SCAN,
+                        testTag = "tab_qr_scan",
+                        onClick = { onSelectTab(PairingTab.QR_SCAN) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    PairingTabPill(
+                        label = "Manual IP",
+                        selected = activeTab == PairingTab.MANUAL_IP,
+                        testTag = "tab_manual_ip",
+                        onClick = { onSelectTab(PairingTab.MANUAL_IP) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
 
-                PairingTab.QR_SCAN -> QrScannerSection(
-                    onQrScanned = onQrScanned
-                )
+                when (activeTab) {
+                    PairingTab.AUTO_DISCOVERY -> AutoDiscoverySection(
+                        hosts = discoveredHosts,
+                        isScanning = isScanning,
+                        onRefresh = onRefreshDiscovery,
+                        onPairHost = onPairHost,
+                        onOpenGuide = onOpenGuide
+                    )
 
-                PairingTab.MANUAL_IP -> ManualIpSection(
-                    onPairManual = onPairManual
+                    PairingTab.QR_SCAN -> QrScannerSection(
+                        onQrScanned = onQrScanned
+                    )
+
+                    PairingTab.MANUAL_IP -> ManualIpSection(
+                        onPairManual = onPairManual
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BluetoothPairingSection(
+    devices: List<BluetoothDeviceItem>,
+    hasPermission: Boolean,
+    isBluetoothEnabled: Boolean,
+    onRefresh: () -> Unit,
+    onPermissionGranted: () -> Unit,
+    onPairBluetooth: (BluetoothDeviceItem, String) -> Unit
+) {
+    val context = LocalContext.current
+    var selectedAddr by rememberSaveable { mutableStateOf<String?>(null) }
+    var pinInput by rememberSaveable { mutableStateOf("") }
+
+    val btPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        onPermissionGranted()
+    }
+
+    if (!hasPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(MaterialTheme.shapes.medium)
+                .background(MaterialTheme.colorScheme.background)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Bluetooth,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(36.dp)
+            )
+            Text(
+                text = "Nearby Devices Permission",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = "Allow Nearby devices permission to connect to your paired Windows PC over Bluetooth.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Button(
+                onClick = {
+                    btPermLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.BLUETOOTH_CONNECT,
+                            Manifest.permission.BLUETOOTH_SCAN
+                        )
+                    )
+                },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("grant_bluetooth_button")
+            ) {
+                Text("Allow Bluetooth")
+            }
+        }
+        return
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (isBluetoothEnabled) "PAIRED WINDOWS PCS" else "BLUETOOTH IS OFF",
+                style = WaveTelemetryText.MicroLabel,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            IconButton(
+                onClick = onRefresh,
+                modifier = Modifier.testTag("refresh_bt_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = stringResource(R.string.cd_refresh_discovery),
+                    tint = MaterialTheme.colorScheme.secondary
                 )
+            }
+        }
+
+        if (!isBluetoothEnabled || devices.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(MaterialTheme.shapes.medium)
+                    .background(MaterialTheme.colorScheme.background)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.BluetoothSearching,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(34.dp)
+                )
+                Text(
+                    text = if (!isBluetoothEnabled) "Turn on Bluetooth" else "No Paired PCs Found",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Pair your Android phone and Windows PC once in Bluetooth Settings, launch WaveLink Desktop, then refresh.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(
+                    onClick = {
+                        context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("open_bt_settings_button")
+                ) {
+                    Text("Open Bluetooth Settings")
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 280.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(devices, key = { it.address }) { dev ->
+                    val expanded = selectedAddr == dev.address
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.medium)
+                            .background(MaterialTheme.colorScheme.background)
+                            .border(
+                                1.dp,
+                                if (expanded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                MaterialTheme.shapes.medium
+                            )
+                            .testTag("bt_device_${dev.address}")
+                            .clickable {
+                                selectedAddr = if (expanded) null else dev.address
+                            }
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Bluetooth,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = dev.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = dev.address,
+                                    style = WaveTelemetryText.MetricCompact,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(visible = expanded) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = pinInput,
+                                    onValueChange = { if (it.length <= 6) pinInput = it.filter(Char::isDigit) },
+                                    label = { Text("6-Digit PIN") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("bt_pin_input"),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
+                                    )
+                                )
+                                Button(
+                                    onClick = { onPairBluetooth(dev, pinInput) },
+                                    modifier = Modifier
+                                        .heightIn(min = 52.dp)
+                                        .testTag("connect_bt_button"),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                ) {
+                                    Text("Pair")
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -531,7 +775,6 @@ private fun QrScannerSection(
                                     }
                                 }
                             } catch (_: Exception) {
-                                // No QR code in frame yet
                             } finally {
                                 reader.reset()
                                 imageProxy.close()

@@ -12,7 +12,8 @@ namespace WaveLink.Desktop;
 public partial class MainWindow : Window
 {
     private readonly WasapiAudioEngine _audioEngine;
-    private readonly WaveProtocolServer _server;
+    private readonly WaveProtocolServer _wifiServer;
+    private readonly BluetoothRfcommServer _bluetoothServer;
     private bool _suppressUiEvents;
     private List<AudioEndpointInfo> _devices = new();
 
@@ -21,22 +22,44 @@ public partial class MainWindow : Window
         InitializeComponent();
 
         _audioEngine = new WasapiAudioEngine();
-        _server = new WaveProtocolServer(_audioEngine);
+        _wifiServer = new WaveProtocolServer(_audioEngine);
+        _bluetoothServer = new BluetoothRfcommServer(
+            _audioEngine,
+            () => _wifiServer.PairingPin,
+            _wifiServer.BuildStateJson
+        );
 
         _audioEngine.VolumeChanged += OnEngineVolumeChanged;
-        _server.ClientConnectionChanged += OnClientConnectionChanged;
-        _server.StreamingStateChanged += OnStreamingStateChanged;
+        _wifiServer.ClientConnectionChanged += OnClientConnectionChanged;
+        _wifiServer.StreamingDirectionChanged += OnStreamingDirectionChanged;
+        _bluetoothServer.ClientConnectionChanged += OnClientConnectionChanged;
+        _bluetoothServer.StreamingDirectionChanged += OnStreamingDirectionChanged;
 
         RefreshDevices();
         SyncVolumeUi(_audioEngine.GetMasterVolume(), _audioEngine.GetMuted());
         RefreshPairingUi();
 
-        _server.Start();
+        _wifiServer.Start();
+        _ = StartBluetoothAsync();
+
         Closed += (_, _) =>
         {
-            _server.Dispose();
+            _bluetoothServer.Dispose();
+            _wifiServer.Dispose();
             _audioEngine.Dispose();
         };
+    }
+
+    private async Task StartBluetoothAsync()
+    {
+        bool ready = await _bluetoothServer.StartAsync();
+        Dispatcher.Invoke(() =>
+        {
+            BluetoothBadge.Text = ready ? "BT RFCOMM READY" : "BT UNAVAILABLE";
+            BluetoothBadge.Foreground = new SolidColorBrush(
+                ready ? Color.FromRgb(0xC8, 0xCC, 0xD4) : Color.FromRgb(0x8A, 0x8E, 0x98)
+            );
+        });
     }
 
     private void RefreshDevices()
@@ -57,11 +80,11 @@ public partial class MainWindow : Window
 
     private void RefreshPairingUi()
     {
-        PinText.Text = _server.PairingPin;
-        AddressText.Text = $"{_server.LocalIpAddress}:{WaveProtocolServer.ControlPort}";
+        PinText.Text = _wifiServer.PairingPin;
+        AddressText.Text = $"{_wifiServer.LocalIpAddress}:{WaveProtocolServer.ControlPort}";
 
         using var generator = new QRCodeGenerator();
-        using var qrData = generator.CreateQrCode(_server.BuildQrPayload(), QRCodeGenerator.ECCLevel.M);
+        using var qrData = generator.CreateQrCode(_wifiServer.BuildQrPayload(), QRCodeGenerator.ECCLevel.M);
         var pngQr = new PngByteQRCode(qrData);
         byte[] pngBytes = pngQr.GetGraphic(10);
 
@@ -71,6 +94,7 @@ public partial class MainWindow : Window
         bmp.CacheOption = BitmapCacheOption.OnLoad;
         bmp.StreamSource = ms;
         bmp.EndInit();
+        bmp.Freeze();
         QrImage.Source = bmp;
     }
 
@@ -103,6 +127,7 @@ public partial class MainWindow : Window
             {
                 StatusLabel.Text = "WAITING FOR ANDROID";
                 StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x8A, 0x8E, 0x98));
+                DirectionText.Text = "STANDBY (WI-FI / BT)";
             }
             else
             {
@@ -112,21 +137,34 @@ public partial class MainWindow : Window
         });
     }
 
-    private void OnStreamingStateChanged(bool streaming)
+    private void OnStreamingDirectionChanged(string direction)
     {
         Dispatcher.Invoke(() =>
         {
-            if (streaming)
+            switch (direction)
             {
-                StatusLabel.Text = "STREAMING LIVE";
-                StatusDot.Fill = Brushes.White;
+                case "PC_TO_PHONE":
+                    StatusLabel.Text = "STREAMING PC → PHONE";
+                    StatusDot.Fill = Brushes.White;
+                    DirectionText.Text = "PC → PHONE SPEAKER";
+                    break;
+                case "PHONE_TO_PC":
+                    StatusLabel.Text = "PLAYING PHONE → PC";
+                    StatusDot.Fill = Brushes.White;
+                    DirectionText.Text = "PHONE → PC SPEAKER";
+                    break;
+                default:
+                    StatusLabel.Text = "CONNECTED STANDBY";
+                    StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xC8, 0xCC, 0xD4));
+                    DirectionText.Text = "STANDBY (WI-FI / BT)";
+                    break;
             }
         });
     }
 
     private void OnRegeneratePinClick(object sender, RoutedEventArgs e)
     {
-        _server.RegeneratePin();
+        _wifiServer.RegeneratePin();
         RefreshPairingUi();
     }
 
@@ -154,7 +192,8 @@ public partial class MainWindow : Window
         {
             _audioEngine.SelectDevice(_devices[idx].Id);
             SyncVolumeUi(_audioEngine.GetMasterVolume(), _audioEngine.GetMuted());
-            await _server.BroadcastStateAsync();
+            await _wifiServer.BroadcastStateAsync();
+            await _bluetoothServer.BroadcastStateAsync();
         }
     }
 }

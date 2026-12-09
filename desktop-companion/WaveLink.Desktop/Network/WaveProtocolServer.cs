@@ -31,7 +31,7 @@ public sealed class WaveProtocolServer : IDisposable
     public string MachineId { get; } = Environment.MachineName;
 
     public event Action<string?>? ClientConnectionChanged;
-    public event Action<bool>? StreamingStateChanged;
+    public event Action<string>? StreamingDirectionChanged;
 
     public WaveProtocolServer(WasapiAudioEngine audioEngine)
     {
@@ -50,7 +50,7 @@ public sealed class WaveProtocolServer : IDisposable
         _tcpListener.Start();
 
         _ = Task.Run(() => BroadcastBeaconLoopAsync(_cts.Token));
-        _ = Task.Run(() => ListenUdpPunchLoopAsync(_cts.Token));
+        _ = Task.Run(() => ListenUdpAudioLoopAsync(_cts.Token));
         _ = Task.Run(() => AcceptClientsLoopAsync(_cts.Token));
     }
 
@@ -64,6 +64,27 @@ public sealed class WaveProtocolServer : IDisposable
     {
         var name = Uri.EscapeDataString(Environment.MachineName);
         return $"wavelink://pair?ip={LocalIpAddress}&ctrl={ControlPort}&audio={AudioPort}&pin={PairingPin}&name={name}";
+    }
+
+    public string BuildStateJson(string messageType)
+    {
+        var devices = _audioEngine.GetOutputDevices()
+            .Select(d => new { id = d.Id, name = d.Name, isDefault = d.IsDefault })
+            .ToArray();
+
+        return JsonSerializer.Serialize(new
+        {
+            type = messageType,
+            hostName = Environment.MachineName,
+            os = $"Windows {Environment.OSVersion.Version.Major}",
+            sampleRate = WasapiAudioEngine.TargetSampleRate,
+            channels = WasapiAudioEngine.TargetChannels,
+            bitsPerSample = 16,
+            volume = _audioEngine.GetMasterVolume(),
+            muted = _audioEngine.GetMuted(),
+            activeDeviceId = _audioEngine.ActiveDeviceId,
+            devices
+        });
     }
 
     public async Task BroadcastStateAsync()
@@ -101,17 +122,25 @@ public sealed class WaveProtocolServer : IDisposable
         }
     }
 
-    private async Task ListenUdpPunchLoopAsync(CancellationToken ct)
+    private async Task ListenUdpAudioLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested && _audioUdp != null)
         {
             try
             {
                 var result = await _audioUdp.ReceiveAsync(ct);
-                var msg = Encoding.UTF8.GetString(result.Buffer);
-                if (msg.StartsWith("WL_JOIN", StringComparison.Ordinal))
+                var buf = result.Buffer;
+                if (buf.Length >= 4 && buf[0] == (byte)'W' && buf[1] == (byte)'L' && buf[2] == (byte)'A' && buf[3] == (byte)'K')
                 {
-                    _targetAudioEndPoint = result.RemoteEndPoint;
+                    _audioEngine.FeedIncomingAudioPacket(buf, buf.Length);
+                }
+                else
+                {
+                    var msg = Encoding.UTF8.GetString(buf);
+                    if (msg.StartsWith("WL_JOIN", StringComparison.Ordinal))
+                    {
+                        _targetAudioEndPoint = result.RemoteEndPoint;
+                    }
                 }
             }
             catch (OperationCanceledException)
@@ -177,7 +206,7 @@ public sealed class WaveProtocolServer : IDisposable
             _clientWriter = writer;
 
             await SendLineAsync(BuildStateJson("WELCOME"));
-            ClientConnectionChanged?.Invoke(_connectedClientName);
+            ClientConnectionChanged?.Invoke($"{_connectedClientName} (Wi-Fi)");
 
             try
             {
@@ -203,15 +232,29 @@ public sealed class WaveProtocolServer : IDisposable
                             {
                                 _targetAudioEndPoint = new IPEndPoint(remoteIp, sp.GetInt32());
                             }
-                            _streamingEnabled = true;
-                            _audioEngine.StartCapture();
-                            StreamingStateChanged?.Invoke(true);
+                            var dir = msg.TryGetProperty("direction", out var dirEl)
+                                ? dirEl.GetString() ?? "PC_TO_PHONE"
+                                : "PC_TO_PHONE";
+
+                            if (dir == "PHONE_TO_PC")
+                            {
+                                _streamingEnabled = false;
+                                _audioEngine.StartSpeakerPlayback();
+                                StreamingDirectionChanged?.Invoke("PHONE_TO_PC");
+                            }
+                            else
+                            {
+                                _streamingEnabled = true;
+                                _audioEngine.StartCapture();
+                                StreamingDirectionChanged?.Invoke("PC_TO_PHONE");
+                            }
                             break;
 
                         case "STOP_STREAM":
                             _streamingEnabled = false;
                             _audioEngine.StopCapture();
-                            StreamingStateChanged?.Invoke(false);
+                            _audioEngine.StopSpeakerPlayback();
+                            StreamingDirectionChanged?.Invoke("STOPPED");
                             break;
 
                         case "SET_VOLUME":
@@ -242,9 +285,10 @@ public sealed class WaveProtocolServer : IDisposable
             {
                 _streamingEnabled = false;
                 _audioEngine.StopCapture();
+                _audioEngine.StopSpeakerPlayback();
                 _clientWriter = null;
                 _targetAudioEndPoint = null;
-                StreamingStateChanged?.Invoke(false);
+                StreamingDirectionChanged?.Invoke("STOPPED");
                 ClientConnectionChanged?.Invoke(null);
             }
         }
@@ -266,27 +310,6 @@ public sealed class WaveProtocolServer : IDisposable
     private void OnWindowsVolumeChanged(float volume, bool muted)
     {
         _ = BroadcastStateAsync();
-    }
-
-    private string BuildStateJson(string messageType)
-    {
-        var devices = _audioEngine.GetOutputDevices()
-            .Select(d => new { id = d.Id, name = d.Name, isDefault = d.IsDefault })
-            .ToArray();
-
-        return JsonSerializer.Serialize(new
-        {
-            type = messageType,
-            hostName = Environment.MachineName,
-            os = $"Windows {Environment.OSVersion.Version.Major}",
-            sampleRate = WasapiAudioEngine.TargetSampleRate,
-            channels = WasapiAudioEngine.TargetChannels,
-            bitsPerSample = 16,
-            volume = _audioEngine.GetMasterVolume(),
-            muted = _audioEngine.GetMuted(),
-            activeDeviceId = _audioEngine.ActiveDeviceId,
-            devices
-        });
     }
 
     private async Task SendLineAsync(string line)

@@ -23,8 +23,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Sync
@@ -53,11 +55,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.ConnectionState
+import com.example.model.PhoneAudioSource
+import com.example.model.StreamDirection
 import com.example.ui.theme.WaveTelemetryText
 
 @Composable
 fun StreamOrb(
     connectionState: ConnectionState,
+    direction: StreamDirection,
+    phoneAudioSource: PhoneAudioSource,
     amplitude: Float,
     hasSavedHost: Boolean,
     onClick: () -> Unit,
@@ -117,17 +123,15 @@ fun StreamOrb(
 
     Box(
         modifier = modifier
-            .size(256.dp)
+            .size(240.dp)
             .scale(pressScale),
         contentAlignment = Alignment.Center
     ) {
-        // Outer reactive concentric audio rings
-        Canvas(modifier = Modifier.size(256.dp)) {
+        Canvas(modifier = Modifier.size(240.dp)) {
             val center = Offset(size.width / 2f, size.height / 2f)
             val baseRadius = size.minDimension * 0.34f
 
             if (isStreaming) {
-                // Expanding subtle monochrome wave ripples
                 val ripple1 = baseRadius + (size.minDimension * 0.14f * ringExpand) + (smoothAmplitude * 16f)
                 val alpha1 = (1f - ringExpand) * (0.28f + smoothAmplitude * 0.35f)
                 drawCircle(
@@ -147,7 +151,6 @@ fun StreamOrb(
                     style = Stroke(width = 1.dp.toPx())
                 )
 
-                // Soft monochrome radial aura
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
@@ -161,7 +164,6 @@ fun StreamOrb(
                     center = center
                 )
             } else {
-                // Tranquil breathing silver ring when idle/connecting
                 val idleRadius = baseRadius + (breathPhase * 6.dp.toPx())
                 val idleColor = if (isError) errorColor.copy(alpha = 0.35f) else outlineColor.copy(alpha = 0.5f + breathPhase * 0.25f)
                 drawCircle(
@@ -173,7 +175,6 @@ fun StreamOrb(
             }
         }
 
-        // Core tactile orb button
         val coreBorderColor = when {
             isError -> errorColor
             isStreaming -> primaryColor
@@ -198,7 +199,7 @@ fun StreamOrb(
 
         Box(
             modifier = Modifier
-                .size(164.dp)
+                .size(156.dp)
                 .clip(CircleShape)
                 .background(coreFillBrush)
                 .border(
@@ -224,9 +225,12 @@ fun StreamOrb(
                 verticalArrangement = Arrangement.Center
             ) {
                 val icon = when {
+                    isStreaming && direction == StreamDirection.PHONE_TO_PC && phoneAudioSource == PhoneAudioSource.MICROPHONE -> Icons.Rounded.Mic
                     isStreaming -> Icons.Rounded.GraphicEq
                     isConnecting -> Icons.Rounded.Sync
+                    isPaused && direction == StreamDirection.PHONE_TO_PC -> Icons.Rounded.ArrowUpward
                     isPaused -> Icons.Rounded.PlayArrow
+                    hasSavedHost && direction == StreamDirection.PHONE_TO_PC -> Icons.Rounded.ArrowUpward
                     hasSavedHost -> Icons.Rounded.PlayArrow
                     else -> Icons.Rounded.Link
                 }
@@ -238,10 +242,13 @@ fun StreamOrb(
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 val label = when {
+                    isStreaming && direction == StreamDirection.PHONE_TO_PC -> "SENDING"
                     isStreaming -> "STREAMING"
                     isConnecting -> "PAIRING"
+                    isPaused && direction == StreamDirection.PHONE_TO_PC -> "SEND AUDIO"
                     isPaused -> "RESUME"
                     isError -> "RETRY"
+                    hasSavedHost && direction == StreamDirection.PHONE_TO_PC -> "SEND AUDIO"
                     hasSavedHost -> "RECONNECT"
                     else -> "PAIR PC"
                 }

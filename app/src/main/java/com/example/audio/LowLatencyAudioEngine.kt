@@ -44,6 +44,7 @@ class LowLatencyAudioEngine(private val context: Context) {
     private var running = false
 
     private var udpSocket: DatagramSocket? = null
+    private var remoteAddrCache: InetAddress? = null
     private var receiveJob: Job? = null
     private var playbackJob: Job? = null
     private var punchJob: Job? = null
@@ -69,7 +70,7 @@ class LowLatencyAudioEngine(private val context: Context) {
         return socket.localPort
     }
 
-    fun start(
+    fun startWifiReceive(
         scope: CoroutineScope,
         remoteIp: String,
         remoteAudioPort: Int,
@@ -83,10 +84,10 @@ class LowLatencyAudioEngine(private val context: Context) {
 
         val socket = udpSocket ?: return
 
-        // Send periodic UDP punch packet so Windows knows our exact endpoint and firewall stays open
         punchJob = scope.launch(Dispatchers.IO) {
             val punchPayload = "WL_JOIN".toByteArray(Charsets.UTF_8)
             val addr = runCatching { InetAddress.getByName(remoteIp) }.getOrNull()
+            remoteAddrCache = addr
             while (isActive && running && addr != null) {
                 try {
                     socket.send(DatagramPacket(punchPayload, punchPayload.size, addr, remoteAudioPort))
@@ -96,7 +97,6 @@ class LowLatencyAudioEngine(private val context: Context) {
             }
         }
 
-        // High-priority UDP packet receiver
         receiveJob = scope.launch(Dispatchers.IO) {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val rxBuf = ByteArray(2048)
@@ -109,14 +109,47 @@ class LowLatencyAudioEngine(private val context: Context) {
                         jitterBuffer.offer(decoded)
                     }
                 } catch (_: SocketTimeoutException) {
-                    // Normal timeout check
                 } catch (_: Exception) {
                     if (!running) break
                 }
             }
         }
 
-        // High-priority AudioTrack low-latency playback loop
+        startPlaybackLoop(scope)
+    }
+
+    fun startExternalReceive(
+        scope: CoroutineScope,
+        preset: LatencyPreset
+    ) {
+        stopAudioLoopsOnly()
+        jitterBuffer.reset()
+        jitterBuffer.targetBufferMs = preset.targetMs
+        running = true
+        startPlaybackLoop(scope)
+    }
+
+    fun feedExternalPacket(data: ByteArray, length: Int = data.size) {
+        if (!running) return
+        val decoded = JitterRingBuffer.parsePacket(data, length) ?: return
+        jitterBuffer.offer(decoded)
+    }
+
+    fun prepareOutboundUdp(remoteIp: String) {
+        prepareSocket()
+        remoteAddrCache = runCatching { InetAddress.getByName(remoteIp) }.getOrNull()
+    }
+
+    fun sendOutboundUdpPacket(packet: ByteArray, remoteIp: String, remoteAudioPort: Int) {
+        try {
+            val socket = udpSocket ?: return
+            val addr = remoteAddrCache ?: InetAddress.getByName(remoteIp).also { remoteAddrCache = it }
+            socket.send(DatagramPacket(packet, packet.size, addr, remoteAudioPort))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startPlaybackLoop(scope: CoroutineScope) {
         playbackJob = scope.launch(Dispatchers.IO) {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val audioTrack = createLowLatencyTrack()
@@ -126,7 +159,7 @@ class LowLatencyAudioEngine(private val context: Context) {
             }
             try {
                 audioTrack.play()
-                val silenceFrame = ByteArray(960) // 5 ms silence at 48 kHz stereo 16-bit
+                val silenceFrame = ByteArray(960)
                 while (isActive && running) {
                     val pcm = jitterBuffer.pollForPlayback()
                     if (pcm != null) {
@@ -136,7 +169,6 @@ class LowLatencyAudioEngine(private val context: Context) {
                         }
                         audioTrack.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
                     } else {
-                        // Avoid busy spin when buffer is priming or waiting
                         audioTrack.write(silenceFrame, 0, silenceFrame.size, AudioTrack.WRITE_BLOCKING)
                     }
                 }
@@ -156,6 +188,7 @@ class LowLatencyAudioEngine(private val context: Context) {
 
     fun stop() {
         stopAudioLoopsOnly()
+        remoteAddrCache = null
         try {
             udpSocket?.close()
         } catch (_: Exception) {

@@ -1,8 +1,9 @@
 package com.example
 
-import com.example.audio.DecodedAudioPacket
 import com.example.audio.JitterRingBuffer
+import com.example.audio.WavePacketCodec
 import com.example.model.QrPairingPayload
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -11,6 +12,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -19,22 +24,16 @@ import java.nio.ByteOrder
 class WaveLinkCoreTest {
 
     private fun buildPacket(seq: Int, tsUs: Long, pcmValue: Short): ByteArray {
-        val pcmBytes = 960
-        val bb = ByteBuffer.allocate(JitterRingBuffer.HEADER_SIZE + pcmBytes).order(ByteOrder.BIG_ENDIAN)
-        bb.put('W'.code.toByte())
-        bb.put('L'.code.toByte())
-        bb.put('A'.code.toByte())
-        bb.put('K'.code.toByte())
-        bb.putInt(seq)
-        bb.putLong(tsUs)
-        bb.putShort(480)
-        bb.put(2)
-        bb.put(0)
-
-        val pcmBb = ByteBuffer.allocate(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
-        repeat(pcmBytes / 2) { pcmBb.putShort(pcmValue) }
-        bb.put(pcmBb.array())
-        return bb.array()
+        val pcmBb = ByteBuffer.allocate(960).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(480) { pcmBb.putShort(pcmValue) }
+        return WavePacketCodec.encodeAudioPacket(
+            sequence = seq.toLong(),
+            timestampUs = tsUs,
+            sampleRateHz = 48000,
+            channels = 2,
+            isSilence = false,
+            pcmBytes = pcmBb.array()
+        )
     }
 
     @Test
@@ -68,6 +67,32 @@ class WaveLinkCoreTest {
 
         assertNotNull(buffer.pollForPlayback())
         assertNotNull(buffer.pollForPlayback())
+
+        val p4 = JitterRingBuffer.parsePacket(buildPacket(4, 20000L, 12000), 980)!!
+        buffer.offer(p4, 17_000_000L)
+        assertNotNull(buffer.pollForPlayback())
+    }
+
+    @Test
+    fun `round trips RFCOMM multiplexed control and audio frames`() {
+        val baos = ByteArrayOutputStream()
+        val dos = DataOutputStream(baos)
+        val ctrlBytes = """{"type":"PING","ts":999}""".toByteArray(Charsets.UTF_8)
+        val audioBytes = buildPacket(seq = 7, tsUs = 5000L, pcmValue = 2500)
+
+        WavePacketCodec.writeRfcommFrame(dos, WavePacketCodec.RFCOMM_FRAME_CONTROL, ctrlBytes)
+        WavePacketCodec.writeRfcommFrame(dos, WavePacketCodec.RFCOMM_FRAME_AUDIO, audioBytes)
+
+        val dis = DataInputStream(ByteArrayInputStream(baos.toByteArray()))
+        val frame1 = WavePacketCodec.readRfcommFrame(dis)
+        val frame2 = WavePacketCodec.readRfcommFrame(dis)
+
+        assertNotNull(frame1)
+        assertNotNull(frame2)
+        assertEquals(WavePacketCodec.RFCOMM_FRAME_CONTROL, frame1!!.first)
+        assertArrayEquals(ctrlBytes, frame1.second)
+        assertEquals(WavePacketCodec.RFCOMM_FRAME_AUDIO, frame2!!.first)
+        assertArrayEquals(audioBytes, frame2.second)
     }
 
     @Test

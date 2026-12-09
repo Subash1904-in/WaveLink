@@ -18,7 +18,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.model.PhoneAudioSource
+import com.example.model.StreamDirection
 import com.example.model.StreamTelemetry
+import com.example.model.TransportMode
 import com.example.ui.theme.WaveTelemetryText
 import java.util.Locale
 
@@ -26,6 +29,9 @@ import java.util.Locale
 fun TelemetryStrip(
     telemetry: StreamTelemetry,
     isStreaming: Boolean,
+    direction: StreamDirection,
+    transportMode: TransportMode,
+    phoneAudioSource: PhoneAudioSource,
     modifier: Modifier = Modifier
 ) {
     val shape = MaterialTheme.shapes.medium
@@ -40,29 +46,55 @@ fun TelemetryStrip(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        TelemetryCell(
-            label = "LATENCY",
-            value = if (isStreaming) "${telemetry.totalEstimatedLatencyMs} ms" else "— ms",
-            highlight = isStreaming
-        )
-        VerticalHairline()
-        TelemetryCell(
-            label = "JITTER",
-            value = if (isStreaming) String.format(Locale.US, "%.1f ms", telemetry.jitterMs) else "— ms",
-            highlight = false
-        )
-        VerticalHairline()
-        TelemetryCell(
-            label = "LOSS",
-            value = if (isStreaming) String.format(Locale.US, "%.1f%%", telemetry.packetLossPercent) else "0.0%",
-            highlight = false
-        )
-        VerticalHairline()
-        TelemetryCell(
-            label = "AUDIO",
-            value = "${telemetry.sampleRateHz / 1000}kHz",
-            highlight = false
-        )
+        if (direction == StreamDirection.PC_TO_PHONE) {
+            TelemetryCell(
+                label = "LATENCY",
+                value = if (isStreaming) "${telemetry.totalEstimatedLatencyMs} ms" else "— ms",
+                highlight = isStreaming
+            )
+            VerticalHairline()
+            TelemetryCell(
+                label = "JITTER",
+                value = if (isStreaming) String.format(Locale.US, "%.1f ms", telemetry.jitterMs) else "— ms",
+                highlight = false
+            )
+            VerticalHairline()
+            TelemetryCell(
+                label = "LOSS",
+                value = if (isStreaming) String.format(Locale.US, "%.1f%%", telemetry.packetLossPercent) else "0.0%",
+                highlight = false
+            )
+            VerticalHairline()
+            TelemetryCell(
+                label = "LINK",
+                value = transportMode.label.uppercase(),
+                highlight = false
+            )
+        } else {
+            TelemetryCell(
+                label = "DIRECTION",
+                value = "TO PC",
+                highlight = isStreaming
+            )
+            VerticalHairline()
+            TelemetryCell(
+                label = "SOURCE",
+                value = if (phoneAudioSource == PhoneAudioSource.MEDIA_AUDIO) "MEDIA" else "MIC",
+                highlight = false
+            )
+            VerticalHairline()
+            TelemetryCell(
+                label = "RTT",
+                value = if (isStreaming) String.format(Locale.US, "%.0f ms", telemetry.networkRttMs) else "— ms",
+                highlight = isStreaming
+            )
+            VerticalHairline()
+            TelemetryCell(
+                label = "LINK",
+                value = transportMode.label.uppercase(),
+                highlight = false
+            )
+        }
     }
 }
 

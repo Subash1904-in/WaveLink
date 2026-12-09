@@ -2,6 +2,21 @@ package com.example.model
 
 import android.net.Uri
 
+enum class TransportMode(val label: String) {
+    WIFI("Wi-Fi"),
+    BLUETOOTH("Bluetooth")
+}
+
+enum class StreamDirection(val label: String, val shortLabel: String) {
+    PC_TO_PHONE("PC → Phone", "PC to Phone"),
+    PHONE_TO_PC("Phone → PC", "Phone to PC")
+}
+
+enum class PhoneAudioSource(val label: String, val subtitle: String) {
+    MEDIA_AUDIO("Media Audio", "App & system playback"),
+    MICROPHONE("Microphone", "Wireless PC mic")
+}
+
 enum class LatencyPreset(
     val label: String,
     val targetMs: Int,
@@ -16,12 +31,20 @@ enum class LatencyPreset(
 data class DiscoveredHost(
     val id: String,
     val name: String,
-    val ipAddress: String,
+    val ipAddress: String = "",
     val controlPort: Int = 49201,
     val audioPort: Int = 49202,
+    val bluetoothAddress: String = "",
+    val transport: TransportMode = TransportMode.WIFI,
     val osLabel: String = "Windows PC",
     val isSaved: Boolean = false,
     val lastSeenMs: Long = System.currentTimeMillis()
+)
+
+data class BluetoothDeviceItem(
+    val name: String,
+    val address: String,
+    val isConnected: Boolean = false
 )
 
 data class WindowsAudioDevice(
@@ -56,7 +79,11 @@ sealed interface ConnectionState {
     data class Discovering(val hostCount: Int) : ConnectionState
     data class Connecting(val host: DiscoveredHost) : ConnectionState
     data class ConnectedPaused(val host: DiscoveredHost) : ConnectionState
-    data class Streaming(val host: DiscoveredHost) : ConnectionState
+    data class Streaming(
+        val host: DiscoveredHost,
+        val direction: StreamDirection = StreamDirection.PC_TO_PHONE,
+        val transport: TransportMode = host.transport
+    ) : ConnectionState
     data class Error(val message: String, val host: DiscoveredHost? = null) : ConnectionState
 }
 

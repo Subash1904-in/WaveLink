@@ -147,10 +147,11 @@ class WaveControlClient {
         }
     }
 
-    suspend fun sendStartStream(localUdpPort: Int) {
+    suspend fun sendStartStream(localUdpPort: Int, direction: com.example.model.StreamDirection = com.example.model.StreamDirection.PC_TO_PHONE) {
         sendJson(JSONObject().apply {
             put("type", "START_STREAM")
             put("udpPort", localUdpPort)
+            put("direction", direction.name)
         })
     }
 

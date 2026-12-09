@@ -1,7 +1,10 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,7 +25,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -33,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.LinkOff
@@ -59,9 +62,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.model.ConnectionState
+import com.example.model.PhoneAudioSource
+import com.example.model.StreamDirection
+import com.example.model.TransportMode
 import com.example.ui.components.BufferSelector
 import com.example.ui.components.StreamOrb
 import com.example.ui.components.TelemetryStrip
+import com.example.ui.components.TransportDirectionPills
 import com.example.ui.components.WindowsControlDeck
 import com.example.ui.sheets.CompanionGuideSheet
 import com.example.ui.sheets.DeviceSwitcherSheet
@@ -78,18 +85,71 @@ fun WaveLinkApp(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
+    val projectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            viewModel.startOutboundWithProjection(result.resultCode, data)
+        }
+    }
+
+    val launchOutboundCapture = {
+        if (state.phoneAudioSource == PhoneAudioSource.MEDIA_AUDIO &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        ) {
+            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+            if (mpm != null) {
+                projectionLauncher.launch(mpm.createScreenCaptureIntent())
+            } else {
+                viewModel.onOrbPressed()
+            }
+        } else {
+            viewModel.onOrbPressed()
+        }
+    }
+
+    val recordAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchOutboundCapture()
+        }
+    }
+
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
-        viewModel.onOrbPressed()
+        if (state.streamDirection == StreamDirection.PHONE_TO_PC &&
+            viewModel.isReadyToStartOutboundCapture() &&
+            state.connectionState !is ConnectionState.Streaming
+        ) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            } else {
+                launchOutboundCapture()
+            }
+        } else {
+            viewModel.onOrbPressed()
+        }
     }
 
     val handleOrbClick = {
+        val isStartingOutbound = state.streamDirection == StreamDirection.PHONE_TO_PC &&
+            state.connectionState !is ConnectionState.Streaming &&
+            viewModel.isReadyToStartOutboundCapture()
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-            state.savedSettings.savedHost != null
+            state.savedSettings.hostFor(state.transportMode) != null
         ) {
             notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else if (isStartingOutbound) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            } else {
+                launchOutboundCapture()
+            }
         } else {
             viewModel.onOrbPressed()
         }
@@ -108,6 +168,7 @@ fun WaveLinkApp(
             contentAlignment = Alignment.TopCenter
         ) {
             val isExpandedLayout = maxWidth >= 720.dp
+            val savedHostForMode = state.savedSettings.hostFor(state.transportMode)
 
             Column(
                 modifier = Modifier
@@ -115,9 +176,12 @@ fun WaveLinkApp(
                     .fillMaxSize()
             ) {
                 TopStudioBar(
-                    state = state,
+                    transportMode = state.transportMode,
                     onOpenPairing = { viewModel.openPairingSheet(PairingTab.AUTO_DISCOVERY) },
-                    onOpenQr = { viewModel.openPairingSheet(PairingTab.QR_SCAN) },
+                    onOpenQr = {
+                        viewModel.selectTransportMode(TransportMode.WIFI)
+                        viewModel.openPairingSheet(PairingTab.QR_SCAN)
+                    },
                     onOpenGuide = viewModel::openGuideSheet
                 )
 
@@ -134,22 +198,35 @@ fun WaveLinkApp(
                                 .weight(1f)
                                 .verticalScroll(rememberScrollState()),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(18.dp)
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             HostIdentityBanner(
                                 state = state,
                                 onPairClick = { viewModel.openPairingSheet(PairingTab.AUTO_DISCOVERY) },
                                 onDisconnect = viewModel::disconnect
                             )
+                            TransportDirectionPills(
+                                transportMode = state.transportMode,
+                                streamDirection = state.streamDirection,
+                                phoneAudioSource = state.phoneAudioSource,
+                                onSelectTransport = viewModel::selectTransportMode,
+                                onSelectDirection = viewModel::selectStreamDirection,
+                                onSelectPhoneSource = viewModel::selectPhoneAudioSource
+                            )
                             StreamOrb(
                                 connectionState = state.connectionState,
+                                direction = state.streamDirection,
+                                phoneAudioSource = state.phoneAudioSource,
                                 amplitude = state.telemetry.amplitude,
-                                hasSavedHost = state.savedSettings.savedHost != null,
+                                hasSavedHost = savedHostForMode != null,
                                 onClick = handleOrbClick
                             )
                             TelemetryStrip(
                                 telemetry = state.telemetry,
-                                isStreaming = state.connectionState is ConnectionState.Streaming
+                                isStreaming = state.connectionState is ConnectionState.Streaming,
+                                direction = state.streamDirection,
+                                transportMode = state.transportMode,
+                                phoneAudioSource = state.phoneAudioSource
                             )
                         }
 
@@ -182,7 +259,7 @@ fun WaveLinkApp(
                             .verticalScroll(rememberScrollState())
                             .padding(bottom = 24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         HostIdentityBanner(
                             state = state,
@@ -190,22 +267,42 @@ fun WaveLinkApp(
                             onDisconnect = viewModel::disconnect
                         )
 
+                        TransportDirectionPills(
+                            transportMode = state.transportMode,
+                            streamDirection = state.streamDirection,
+                            phoneAudioSource = state.phoneAudioSource,
+                            onSelectTransport = viewModel::selectTransportMode,
+                            onSelectDirection = viewModel::selectStreamDirection,
+                            onSelectPhoneSource = viewModel::selectPhoneAudioSource
+                        )
+
                         StreamOrb(
                             connectionState = state.connectionState,
+                            direction = state.streamDirection,
+                            phoneAudioSource = state.phoneAudioSource,
                             amplitude = state.telemetry.amplitude,
-                            hasSavedHost = state.savedSettings.savedHost != null,
+                            hasSavedHost = savedHostForMode != null,
                             onClick = handleOrbClick
                         )
 
                         TelemetryStrip(
                             telemetry = state.telemetry,
-                            isStreaming = state.connectionState is ConnectionState.Streaming
+                            isStreaming = state.connectionState is ConnectionState.Streaming,
+                            direction = state.streamDirection,
+                            transportMode = state.transportMode,
+                            phoneAudioSource = state.phoneAudioSource
                         )
 
-                        BufferSelector(
-                            selectedPreset = state.latencyPreset,
-                            onSelectPreset = viewModel::selectLatencyPreset
-                        )
+                        AnimatedVisibility(
+                            visible = state.streamDirection == StreamDirection.PC_TO_PHONE,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically()
+                        ) {
+                            BufferSelector(
+                                selectedPreset = state.latencyPreset,
+                                onSelectPreset = viewModel::selectLatencyPreset
+                            )
+                        }
 
                         val isRemoteReady = state.connectionState is ConnectionState.Streaming ||
                             state.connectionState is ConnectionState.ConnectedPaused
@@ -228,10 +325,14 @@ fun WaveLinkApp(
 
                         if (!isRemoteReady) {
                             QuickActionFooter(
-                                hasSavedHost = state.savedSettings.savedHost != null,
-                                savedHostName = state.savedSettings.savedHost?.name,
+                                transportMode = state.transportMode,
+                                hasSavedHost = savedHostForMode != null,
+                                savedHostName = savedHostForMode?.name,
                                 onPairClick = { viewModel.openPairingSheet(PairingTab.AUTO_DISCOVERY) },
-                                onScanQrClick = { viewModel.openPairingSheet(PairingTab.QR_SCAN) },
+                                onScanQrClick = {
+                                    viewModel.selectTransportMode(TransportMode.WIFI)
+                                    viewModel.openPairingSheet(PairingTab.QR_SCAN)
+                                },
                                 onForgetHost = viewModel::forgetSavedHost
                             )
                         }
@@ -242,16 +343,23 @@ fun WaveLinkApp(
     }
 
     if (state.isPairingSheetOpen) {
+        val autoStartOnPair = state.streamDirection == StreamDirection.PC_TO_PHONE
         PairingSheet(
+            transportMode = state.transportMode,
             activeTab = state.activePairingTab,
             discoveredHosts = state.discoveredHosts,
+            bondedBluetoothDevices = state.bondedBluetoothDevices,
+            hasBluetoothPermission = state.hasBluetoothPermission,
+            isBluetoothEnabled = state.isBluetoothEnabled,
             isScanning = state.isScanning,
             errorMessage = state.pairingError,
             onSelectTab = viewModel::selectPairingTab,
             onRefreshDiscovery = viewModel::refreshDiscovery,
-            onPairHost = viewModel::pairWithHost,
-            onPairManual = viewModel::pairManual,
-            onQrScanned = viewModel::handleQrScanned,
+            onPairHost = { host, pin -> viewModel.pairWithHost(host, pin, autoStartOnPair) },
+            onPairBluetooth = { dev, pin -> viewModel.pairWithBluetoothDevice(dev, pin, autoStartOnPair) },
+            onPairManual = { ip, port, pin -> viewModel.pairManual(ip, port, pin, autoStartOnPair) },
+            onQrScanned = { raw -> viewModel.handleQrScanned(raw, autoStartOnPair) },
+            onBluetoothPermissionUpdated = viewModel::refreshBluetoothDevices,
             onOpenGuide = {
                 viewModel.closePairingSheet()
                 viewModel.openGuideSheet()
@@ -278,7 +386,7 @@ fun WaveLinkApp(
 
 @Composable
 private fun TopStudioBar(
-    state: WaveUiState,
+    transportMode: TransportMode,
     onOpenPairing: () -> Unit,
     onOpenQr: () -> Unit,
     onOpenGuide: () -> Unit
@@ -343,7 +451,7 @@ private fun TopStudioBar(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = stringResource(R.string.action_pair_pc),
+                    text = if (transportMode == TransportMode.BLUETOOTH) "Pair BT" else stringResource(R.string.action_pair_pc),
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -358,22 +466,27 @@ private fun HostIdentityBanner(
     onPairClick: () -> Unit,
     onDisconnect: () -> Unit
 ) {
+    val saved = state.savedSettings.hostFor(state.transportMode)
     val (statusLabel, hostLabel, isConnected, isError) = when (val conn = state.connectionState) {
         is ConnectionState.Streaming -> Quad(
-            stringResource(R.string.status_streaming),
-            "${conn.host.name} • ${conn.host.ipAddress}",
+            if (conn.direction == StreamDirection.PHONE_TO_PC) {
+                stringResource(R.string.status_streaming_outbound)
+            } else {
+                stringResource(R.string.status_streaming)
+            },
+            "${conn.host.name} • ${conn.transport.label}",
             true,
             false
         )
         is ConnectionState.ConnectedPaused -> Quad(
             stringResource(R.string.status_paused),
-            "${conn.host.name} • ${conn.host.ipAddress}",
+            "${conn.host.name} • ${conn.host.transport.label}",
             true,
             false
         )
         is ConnectionState.Connecting -> Quad(
             stringResource(R.string.status_connecting),
-            "${conn.host.name} • ${conn.host.ipAddress}",
+            "${conn.host.name} • ${conn.host.transport.label}",
             false,
             false
         )
@@ -390,11 +503,20 @@ private fun HostIdentityBanner(
             true
         )
         is ConnectionState.Disconnected -> {
-            val saved = state.savedSettings.savedHost
             if (saved != null) {
-                Quad("SAVED PC READY", "${saved.name} • ${saved.ipAddress}", false, false)
+                val detail = if (saved.transport == TransportMode.BLUETOOTH) {
+                    "${saved.name} • ${saved.bluetoothAddress}"
+                } else {
+                    "${saved.name} • ${saved.ipAddress}"
+                }
+                Quad("SAVED ${state.transportMode.label.uppercase()} PC", detail, false, false)
             } else {
-                Quad(stringResource(R.string.status_disconnected), "Tap Pair PC or Scan QR", false, false)
+                Quad(
+                    stringResource(R.string.status_disconnected),
+                    if (state.transportMode == TransportMode.BLUETOOTH) "Tap Pair BT to choose PC" else "Tap Pair PC or Scan QR",
+                    false,
+                    false
+                )
             }
         }
     }
@@ -466,7 +588,7 @@ private fun HostIdentityBanner(
             }
         } else {
             Icon(
-                imageVector = Icons.Rounded.Computer,
+                imageVector = if (state.transportMode == TransportMode.BLUETOOTH) Icons.Rounded.Bluetooth else Icons.Rounded.Computer,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(20.dp)
@@ -477,6 +599,7 @@ private fun HostIdentityBanner(
 
 @Composable
 private fun QuickActionFooter(
+    transportMode: TransportMode,
     hasSavedHost: Boolean,
     savedHostName: String?,
     onPairClick: () -> Unit,
@@ -498,16 +621,18 @@ private fun QuickActionFooter(
                     .heightIn(min = 48.dp)
                     .testTag("footer_auto_discover_button")
             ) {
-                Text("Auto-Discover PC")
+                Text(if (transportMode == TransportMode.BLUETOOTH) "Select Bluetooth PC" else "Auto-Discover PC")
             }
-            OutlinedButton(
-                onClick = onScanQrClick,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .testTag("footer_scan_qr_button")
-            ) {
-                Text("Scan Desktop QR")
+            if (transportMode == TransportMode.WIFI) {
+                OutlinedButton(
+                    onClick = onScanQrClick,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("footer_scan_qr_button")
+                ) {
+                    Text("Scan Desktop QR")
+                }
             }
         }
 
