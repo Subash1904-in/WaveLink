@@ -1,0 +1,93 @@
+package com.example.model
+
+import android.net.Uri
+
+enum class LatencyPreset(
+    val label: String,
+    val targetMs: Int,
+    val subtitle: String
+) {
+    ULTRA_LOW("Ultra", 10, "10 ms • 5 GHz ideal"),
+    LOW("Low", 20, "20 ms • Gaming"),
+    BALANCED("Balanced", 40, "40 ms • Everyday"),
+    STABLE("Stable", 80, "80 ms • Busy Wi-Fi")
+}
+
+data class DiscoveredHost(
+    val id: String,
+    val name: String,
+    val ipAddress: String,
+    val controlPort: Int = 49201,
+    val audioPort: Int = 49202,
+    val osLabel: String = "Windows PC",
+    val isSaved: Boolean = false,
+    val lastSeenMs: Long = System.currentTimeMillis()
+)
+
+data class WindowsAudioDevice(
+    val id: String,
+    val name: String,
+    val isDefault: Boolean
+)
+
+data class WindowsAudioState(
+    val masterVolume: Float = 0.75f,
+    val isMuted: Boolean = false,
+    val activeDeviceId: String = "",
+    val activeDeviceName: String = "Default Output",
+    val devices: List<WindowsAudioDevice> = emptyList()
+)
+
+data class StreamTelemetry(
+    val networkRttMs: Float = 0f,
+    val bufferFillMs: Float = 0f,
+    val jitterMs: Float = 0f,
+    val packetLossPercent: Float = 0f,
+    val amplitude: Float = 0f,
+    val sampleRateHz: Int = 48000,
+    val bitrateKbps: Int = 1536
+) {
+    val totalEstimatedLatencyMs: Int
+        get() = ((networkRttMs / 2f) + bufferFillMs).toInt().coerceAtLeast(0)
+}
+
+sealed interface ConnectionState {
+    data object Disconnected : ConnectionState
+    data class Discovering(val hostCount: Int) : ConnectionState
+    data class Connecting(val host: DiscoveredHost) : ConnectionState
+    data class ConnectedPaused(val host: DiscoveredHost) : ConnectionState
+    data class Streaming(val host: DiscoveredHost) : ConnectionState
+    data class Error(val message: String, val host: DiscoveredHost? = null) : ConnectionState
+}
+
+data class QrPairingPayload(
+    val ip: String,
+    val controlPort: Int,
+    val audioPort: Int,
+    val pin: String,
+    val name: String
+) {
+    companion object {
+        fun parse(raw: String): QrPairingPayload? {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("wavelink://", ignoreCase = true)) return null
+            return try {
+                val uri = Uri.parse(trimmed)
+                val ip = uri.getQueryParameter("ip")?.takeIf { it.isNotBlank() } ?: return null
+                val ctrl = uri.getQueryParameter("ctrl")?.toIntOrNull() ?: 49201
+                val audio = uri.getQueryParameter("audio")?.toIntOrNull() ?: 49202
+                val pin = uri.getQueryParameter("pin")?.takeIf { it.isNotBlank() } ?: ""
+                val name = uri.getQueryParameter("name")?.takeIf { it.isNotBlank() } ?: ip
+                QrPairingPayload(
+                    ip = ip,
+                    controlPort = ctrl,
+                    audioPort = audio,
+                    pin = pin,
+                    name = name
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}

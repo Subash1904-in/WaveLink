@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">WaveLink</string>
+    <string name="tagline">LOW-LATENCY WI-FI AUDIO BRIDGE</string>
+    <string name="status_disconnected">NO PC LINKED</string>
+    <string name="status_discovering">SCANNING LAN</string>
+    <string name="status_connecting">HANDSHAKING</string>
+    <string name="status_streaming">LIVE STREAM</string>
+    <string name="status_paused">STANDBY</string>
+    <string name="action_pair_pc">Pair PC</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_start_stream">Start Stream</string>
+    <string name="action_stop_stream">Stop Stream</string>
+    <string name="action_scan_qr">Scan QR Code</string>
+    <string name="action_manual_connect">Manual IP</string>
+    <string name="action_companion_guide">Desktop Companion</string>
+    <string name="label_windows_volume">WINDOWS MASTER</string>
+    <string name="label_phone_gain">PHONE GAIN</string>
+    <string name="label_output_device">WINDOWS OUTPUT</string>
+    <string name="label_latency_buffer">JITTER BUFFER</string>
+    <string name="notif_channel_name">WaveLink Audio Stream</string>
+    <string name="notif_channel_desc">Keeps low-latency Windows audio streaming active in background</string>
+    <string name="cd_pair_button">Open PC pairing sheet</string>
+    <string name="cd_companion_guide">Open Windows desktop companion setup guide</string>
+    <string name="cd_stream_orb">Toggle low-latency audio stream</string>
+    <string name="cd_mute_windows">Toggle Windows master mute</string>
+    <string name="cd_device_switcher">Switch Windows audio output device</string>
+    <string name="cd_close_sheet">Close sheet</string>
+    <string name="cd_refresh_discovery">Refresh LAN scan</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "WaveLink",
+  "description": "Low-latency Wi-Fi Windows audio receiver for Android with monochrome AMOLED console, QR and auto pairing, and native C# .NET WASAPI companion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

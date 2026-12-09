@@ -1,0 +1,13 @@
+<Application x:Class="WaveLink.Desktop.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             StartupUri="MainWindow.xaml">
+    <Application.Resources>
+        <SolidColorBrush x:Key="AmoledBlackBrush" Color="#000000" />
+        <SolidColorBrush x:Key="ObsidianPanelBrush" Color="#0C0C0F" />
+        <SolidColorBrush x:Key="HairlineBorderBrush" Color="#24242A" />
+        <SolidColorBrush x:Key="PureWhiteBrush" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="BrushedSilverBrush" Color="#C8CCD4" />
+        <SolidColorBrush x:Key="AshSilverBrush" Color="#8A8E98" />
+    </Application.Resources>
+</Application>
