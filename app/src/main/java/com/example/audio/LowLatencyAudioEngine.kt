@@ -26,6 +26,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import kotlin.math.roundToInt
+import kotlin.math.tanh
 
 class LowLatencyAudioEngine(private val context: Context) {
 
@@ -35,7 +36,7 @@ class LowLatencyAudioEngine(private val context: Context) {
     }
 
     private val jitterBuffer = JitterRingBuffer(
-        initialTargetMs = LatencyPreset.LOW.targetMs,
+        initialTargetMs = LatencyPreset.BALANCED.targetMs,
         sampleRateHz = SAMPLE_RATE,
         channels = CHANNELS
     )
@@ -120,8 +121,8 @@ class LowLatencyAudioEngine(private val context: Context) {
         }
 
         receiveJob = scope.launch(Dispatchers.IO) {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val rxBuf = ByteArray(2048)
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            val rxBuf = ByteArray(4096)
             val packet = DatagramPacket(rxBuf, rxBuf.size)
             while (isActive && running) {
                 try {
@@ -138,17 +139,28 @@ class LowLatencyAudioEngine(private val context: Context) {
             }
         }
 
-        // Watchdog: if no UDP packets arrive within 1.4s (e.g., Windows Firewall / router blocks UDP),
-        // seamlessly fall back to TCP audio stream on remoteTcpAudioPort.
+        // Watchdog + Lossless Auto-Upgrade:
+        // 1) If no UDP packets arrive within 1.4s (firewall/NAT), switch to TCP :49203.
+        // 2) If UDP exhibits packet loss (>= 3 missed packets or > 0.5% loss), automatically
+        //    upgrade to reliable TCP :49203 for crackle-free, lossless PCM delivery.
         tcpFallbackJob = scope.launch(Dispatchers.IO) {
             delay(1400)
-            if (!isActive || !running || receivedPackets > 0L) return@launch
+            var shouldUpgradeToTcp = (receivedPackets == 0L)
+            while (!shouldUpgradeToTcp && isActive && running && activeProtocolLabel == "UDP") {
+                val stats = jitterBuffer.snapshotStats()
+                if (stats.lostPacketCount >= 3 || (receivedPackets >= 50L && stats.packetLossPercent > 0.5f)) {
+                    shouldUpgradeToTcp = true
+                    break
+                }
+                delay(500)
+            }
+            if (!isActive || !running || !shouldUpgradeToTcp) return@launch
 
             var tcpSock: Socket? = null
             try {
                 tcpSock = Socket().apply {
                     tcpNoDelay = true
-                    receiveBufferSize = 128 * 1024
+                    receiveBufferSize = 256 * 1024
                     soTimeout = 4000
                     connect(InetSocketAddress(remoteIp, remoteTcpAudioPort), 3500)
                 }
@@ -165,8 +177,12 @@ class LowLatencyAudioEngine(private val context: Context) {
                 activeProtocolLabel = "TCP"
                 onFallbackToTcp()
 
-                val input = DataInputStream(BufferedInputStream(tcpSock.getInputStream(), 32 * 1024))
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                // Stop redundant UDP loops once TCP stream is active
+                punchJob?.cancel()
+                receiveJob?.cancel()
+
+                val input = DataInputStream(BufferedInputStream(tcpSock.getInputStream(), 64 * 1024))
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
                 while (isActive && running) {
                     val frameLen = try {
                         input.readInt()
@@ -236,25 +252,41 @@ class LowLatencyAudioEngine(private val context: Context) {
 
     private fun startPlaybackLoop(scope: CoroutineScope) {
         playbackJob = scope.launch(Dispatchers.IO) {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val audioTrack = createLowLatencyTrack()
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            val audioTrack = createLowLatencyTrack(jitterBuffer.targetBufferMs)
             if (audioTrack == null) {
                 running = false
                 return@launch
             }
             try {
                 audioTrack.play()
-                val silenceFrame = ByteArray(960)
+                val plcFrame = ByteArray(960)
+                var lastLeftSample = 0f
+                var lastRightSample = 0f
+                var wasUnderrun = false
+
                 while (isActive && running) {
                     val pcm = jitterBuffer.pollForPlayback()
-                    if (pcm != null) {
+                    if (pcm != null && pcm.size >= 4) {
                         val gain = phoneGain
                         if (gain != 1.0f) {
                             applyGainInPlace(pcm, gain)
                         }
+                        if (wasUnderrun) {
+                            applyFadeInInPlace(pcm, fadeFrames = 96)
+                            wasUnderrun = false
+                        }
+                        val tailIdx = pcm.size - 4
+                        lastLeftSample = readSample(pcm, tailIdx).toFloat()
+                        lastRightSample = readSample(pcm, tailIdx + 2).toFloat()
                         audioTrack.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
                     } else {
-                        audioTrack.write(silenceFrame, 0, silenceFrame.size, AudioTrack.WRITE_BLOCKING)
+                        wasUnderrun = true
+                        fillPlcDecayFrame(plcFrame, lastLeftSample, lastRightSample) { l, r ->
+                            lastLeftSample = l
+                            lastRightSample = r
+                        }
+                        audioTrack.write(plcFrame, 0, plcFrame.size, AudioTrack.WRITE_BLOCKING)
                     }
                 }
             } catch (_: Exception) {
@@ -300,17 +332,19 @@ class LowLatencyAudioEngine(private val context: Context) {
         }
     }
 
-    private fun createLowLatencyTrack(): AudioTrack? {
+    private fun createLowLatencyTrack(targetBufferMs: Int): AudioTrack? {
         val channelMask = AudioFormat.CHANNEL_OUT_STEREO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBufBytes = AudioTrack.getMinBufferSize(SAMPLE_RATE, channelMask, encoding)
-            .coerceAtLeast(1920)
+            .coerceAtLeast(3840)
 
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val hwFrames = audioManager?.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)
             ?.toIntOrNull()
-            ?.coerceAtLeast(128) ?: 240
-        val optimalBytes = maxOf(minBufBytes, hwFrames * 4 * 2)
+            ?.coerceAtLeast(192) ?: 240
+        // Generous HAL ring buffer prevents AudioMixer starvation clicks during GC or UI redraws
+        val halTargetBytes = (targetBufferMs * 192).coerceIn(16384, 65536)
+        val optimalBytes = maxOf(minBufBytes * 2, hwFrames * 4 * 8, halTargetBytes)
 
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -324,26 +358,31 @@ class LowLatencyAudioEngine(private val context: Context) {
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val lowLatency = runCatching {
+            val perfMode = if (targetBufferMs < 40) {
+                AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+            } else {
+                AudioTrack.PERFORMANCE_MODE_NONE
+            }
+            val track = runCatching {
                 AudioTrack.Builder()
                     .setAudioAttributes(attrs)
                     .setAudioFormat(format)
                     .setBufferSizeInBytes(optimalBytes)
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .setPerformanceMode(perfMode)
                     .build()
             }.getOrNull()
-            if (lowLatency != null && lowLatency.state == AudioTrack.STATE_INITIALIZED) {
-                return lowLatency
+            if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+                return track
             }
-            lowLatency?.release()
+            track?.release()
         }
 
         return try {
             AudioTrack.Builder()
                 .setAudioAttributes(attrs)
                 .setAudioFormat(format)
-                .setBufferSizeInBytes(optimalBytes * 2)
+                .setBufferSizeInBytes(optimalBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
         } catch (_: Exception) {
@@ -351,15 +390,65 @@ class LowLatencyAudioEngine(private val context: Context) {
         }
     }
 
+    private fun readSample(pcm: ByteArray, offset: Int): Int {
+        val lo = pcm[offset].toInt() and 0xFF
+        val hi = pcm[offset + 1].toInt()
+        return (hi shl 8) or lo
+    }
+
+    private fun writeSample(pcm: ByteArray, offset: Int, sample: Int) {
+        val clamped = sample.coerceIn(-32768, 32767)
+        pcm[offset] = (clamped and 0xFF).toByte()
+        pcm[offset + 1] = ((clamped shr 8) and 0xFF).toByte()
+    }
+
+    private fun applyFadeInInPlace(pcm: ByteArray, fadeFrames: Int) {
+        val totalFrames = pcm.size / 4
+        val rampFrames = minOf(fadeFrames, totalFrames)
+        if (rampFrames <= 0) return
+        for (frame in 0 until rampFrames) {
+            val factor = frame.toFloat() / rampFrames.toFloat()
+            val idx = frame * 4
+            val l = (readSample(pcm, idx) * factor).roundToInt()
+            val r = (readSample(pcm, idx + 2) * factor).roundToInt()
+            writeSample(pcm, idx, l)
+            writeSample(pcm, idx + 2, r)
+        }
+    }
+
+    private inline fun fillPlcDecayFrame(
+        frame: ByteArray,
+        startLeft: Float,
+        startRight: Float,
+        onFinish: (Float, Float) -> Unit
+    ) {
+        var l = startLeft
+        var r = startRight
+        var idx = 0
+        while (idx + 3 < frame.size) {
+            l *= 0.96f
+            r *= 0.96f
+            writeSample(frame, idx, l.roundToInt())
+            writeSample(frame, idx + 2, r.roundToInt())
+            idx += 4
+        }
+        onFinish(if (kotlin.math.abs(l) < 1f) 0f else l, if (kotlin.math.abs(r) < 1f) 0f else r)
+    }
+
     private fun applyGainInPlace(pcm: ByteArray, gain: Float) {
         var i = 0
         while (i + 1 < pcm.size) {
-            val lo = pcm[i].toInt() and 0xFF
-            val hi = pcm[i + 1].toInt()
-            val sample = (hi shl 8) or lo
-            val scaled = (sample * gain).roundToInt().coerceIn(-32768, 32767)
-            pcm[i] = (scaled and 0xFF).toByte()
-            pcm[i + 1] = ((scaled shr 8) and 0xFF).toByte()
+            val sample = readSample(pcm, i) / 32768.0
+            var scaled = sample * gain
+            // Soft-knee limiting above 0.95 prevents digital clipping distortion at >100% phone gain
+            val absVal = kotlin.math.abs(scaled)
+            if (absVal > 0.95) {
+                val excess = (absVal - 0.95) / 0.05
+                val limited = 0.95 + 0.05 * tanh(excess)
+                scaled = if (scaled < 0) -limited else limited
+            }
+            val pcmOut = (scaled * 32767.0).roundToInt().coerceIn(-32768, 32767)
+            writeSample(pcm, i, pcmOut)
             i += 2
         }
     }

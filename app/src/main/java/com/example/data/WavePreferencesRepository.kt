@@ -22,7 +22,7 @@ data class SavedSettings(
     val savedWifiHost: DiscoveredHost? = null,
     val savedBluetoothHost: DiscoveredHost? = null,
     val savedPin: String = "",
-    val latencyPreset: LatencyPreset = LatencyPreset.LOW,
+    val latencyPreset: LatencyPreset = LatencyPreset.BALANCED,
     val phoneGain: Float = 1.0f,
     val transportMode: TransportMode = TransportMode.WIFI,
     val streamDirection: StreamDirection = StreamDirection.PC_TO_PHONE,
@@ -85,7 +85,7 @@ class WavePreferencesRepository(private val context: Context) {
 
         val preset = prefs[Keys.LATENCY_PRESET]?.let { name ->
             LatencyPreset.entries.firstOrNull { it.name == name }
-        } ?: LatencyPreset.LOW
+        } ?: LatencyPreset.BALANCED
 
         val transport = prefs[Keys.TRANSPORT_MODE]?.let { name ->
             TransportMode.entries.firstOrNull { it.name == name }

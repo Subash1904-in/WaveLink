@@ -53,7 +53,7 @@ class WaveSessionManager private constructor(private val appContext: Context) {
     val bluetooth = BluetoothTransportClient(appContext)
     private val wifiControl = WaveControlClient()
     private val audioEngine = LowLatencyAudioEngine(appContext)
-    private val phoneCapture = PhoneAudioCaptureEngine()
+    private val phoneCapture = PhoneAudioCaptureEngine(appContext)
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -64,7 +64,7 @@ class WaveSessionManager private constructor(private val appContext: Context) {
     private val _telemetry = MutableStateFlow(StreamTelemetry())
     val telemetry: StateFlow<StreamTelemetry> = _telemetry.asStateFlow()
 
-    private val _latencyPreset = MutableStateFlow(LatencyPreset.LOW)
+    private val _latencyPreset = MutableStateFlow(LatencyPreset.BALANCED)
     val latencyPreset: StateFlow<LatencyPreset> = _latencyPreset.asStateFlow()
 
     private val _phoneGain = MutableStateFlow(1.0f)

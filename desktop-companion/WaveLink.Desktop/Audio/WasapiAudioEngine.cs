@@ -31,6 +31,14 @@ public sealed class WasapiAudioEngine : IDisposable
     private long _lastPacketTickMs;
     private long _packetsEmitted;
 
+    // Stateful continuous resampler state (prevents phase-jump clicks on 44.1/96 kHz endpoints)
+    private double _resamplePos;
+    private int _lastSrcSampleRate;
+    private readonly float[] _historyLeft = new float[4];
+    private readonly float[] _historyRight = new float[4];
+    private int _historyCount;
+    private uint _ditherRng = 0x12345678u;
+
     private string? _savedPhysicalDeviceId;
     private string _captureEndpointId = string.Empty;
 
@@ -317,9 +325,6 @@ public sealed class WasapiAudioEngine : IDisposable
         {
             return;
         }
-        bool isSilence = (packet[19] & 0x01) != 0;
-        if (isSilence) return;
-
         var buf = _playbackBuffer;
         if (buf == null) return;
         buf.AddSamples(packet, HeaderBytes, length - HeaderBytes);
@@ -331,6 +336,11 @@ public sealed class WasapiAudioEngine : IDisposable
         lock (_emitLock)
         {
             _accumOffset = 0;
+            _resamplePos = 0.0;
+            _lastSrcSampleRate = 0;
+            _historyCount = 0;
+            Array.Clear(_historyLeft);
+            Array.Clear(_historyRight);
             Interlocked.Exchange(ref _packetsEmitted, 0);
             Volatile.Write(ref _lastPacketTickMs, Environment.TickCount64);
         }
@@ -344,17 +354,17 @@ public sealed class WasapiAudioEngine : IDisposable
         {
             if (_capture == null) return;
             long last = Volatile.Read(ref _lastPacketTickMs);
-            if (Environment.TickCount64 - last >= 40)
+            if (Environment.TickCount64 - last >= 80)
             {
                 lock (_emitLock)
                 {
-                    if (_capture != null && Environment.TickCount64 - Volatile.Read(ref _lastPacketTickMs) >= 40)
+                    if (_capture != null && Environment.TickCount64 - Volatile.Read(ref _lastPacketTickMs) >= 80)
                     {
                         EmitPacketLocked(_silencePcm, PcmBytesPerPacket, isSilence: true);
                     }
                 }
             }
-        }, null, 45, 45);
+        }, null, 80, 50);
     }
 
     private void StopCaptureLocked()
@@ -384,10 +394,10 @@ public sealed class WasapiAudioEngine : IDisposable
         var waveFormat = new WaveFormat(TargetSampleRate, 16, TargetChannels);
         _playbackBuffer = new BufferedWaveProvider(waveFormat)
         {
-            BufferDuration = TimeSpan.FromMilliseconds(240),
+            BufferDuration = TimeSpan.FromMilliseconds(320),
             DiscardOnBufferOverflow = true
         };
-        _speakerOut = new WasapiOut(_activeDevice, AudioClientShareMode.Shared, false, 25);
+        _speakerOut = new WasapiOut(_activeDevice, AudioClientShareMode.Shared, false, 45);
         _speakerOut.Init(_playbackBuffer);
         _speakerOut.Play();
     }
@@ -432,11 +442,11 @@ public sealed class WasapiAudioEngine : IDisposable
         if (e.BytesRecorded <= 0 || _capture == null) return;
 
         var wf = _capture.WaveFormat;
-        var pcm16 = ConvertToTargetPcm16(e.Buffer, e.BytesRecorded, wf);
-        if (pcm16.Length == 0) return;
-
         lock (_emitLock)
         {
+            var pcm16 = ConvertToTargetPcm16Locked(e.Buffer, e.BytesRecorded, wf);
+            if (pcm16.Length == 0) return;
+
             int srcOffset = 0;
             while (srcOffset < pcm16.Length)
             {
@@ -475,7 +485,7 @@ public sealed class WasapiAudioEngine : IDisposable
         PacketReady?.Invoke(packet, packet.Length);
     }
 
-    private static byte[] ConvertToTargetPcm16(byte[] buffer, int bytesRecorded, WaveFormat wf)
+    private byte[] ConvertToTargetPcm16Locked(byte[] buffer, int bytesRecorded, WaveFormat wf)
     {
         int srcChannels = Math.Max(1, wf.Channels);
         var ieeeFloatGuid = new Guid("00000003-0000-0010-8000-00aa00389b71");
@@ -489,7 +499,25 @@ public sealed class WasapiAudioEngine : IDisposable
         int srcFrames = bytesRecorded / frameBytes;
         if (srcFrames == 0) return Array.Empty<byte>();
 
-        var stereo = new float[srcFrames * 2];
+        if (_lastSrcSampleRate != wf.SampleRate)
+        {
+            _lastSrcSampleRate = wf.SampleRate;
+            _resamplePos = 0.0;
+            _historyCount = 0;
+            Array.Clear(_historyLeft);
+            Array.Clear(_historyRight);
+        }
+
+        // Build contiguous padded array [4 history samples + srcFrames] so Hermite interpolation has zero seam clicks
+        int totalFrames = _historyCount + srcFrames;
+        var leftBuf = new float[totalFrames];
+        var rightBuf = new float[totalFrames];
+        for (int h = 0; h < _historyCount; h++)
+        {
+            leftBuf[h] = _historyLeft[h];
+            rightBuf[h] = _historyRight[h];
+        }
+
         for (int f = 0; f < srcFrames; f++)
         {
             int baseIdx = f * frameBytes;
@@ -503,46 +531,115 @@ public sealed class WasapiAudioEngine : IDisposable
                 float center = ReadSampleNormalized(buffer, baseIdx + 2 * bytesPerSample, bytesPerSample, isFloat);
                 float sl = ReadSampleNormalized(buffer, baseIdx + 4 * bytesPerSample, bytesPerSample, isFloat);
                 float sr = ReadSampleNormalized(buffer, baseIdx + 5 * bytesPerSample, bytesPerSample, isFloat);
-                left = Math.Clamp(left + 0.707f * center + 0.5f * sl, -1f, 1f);
-                right = Math.Clamp(right + 0.707f * center + 0.5f * sr, -1f, 1f);
+                left = left + 0.707f * center + 0.5f * sl;
+                right = right + 0.707f * center + 0.5f * sr;
             }
 
-            stereo[f * 2] = left;
-            stereo[f * 2 + 1] = right;
+            leftBuf[_historyCount + f] = SoftLimit(left);
+            rightBuf[_historyCount + f] = SoftLimit(right);
         }
 
-        float[] resampled;
-        int outFrames;
         if (wf.SampleRate == TargetSampleRate)
         {
-            resampled = stereo;
-            outFrames = srcFrames;
-        }
-        else
-        {
-            double ratio = (double)TargetSampleRate / wf.SampleRate;
-            outFrames = Math.Max(1, (int)Math.Round(srcFrames * ratio));
-            resampled = new float[outFrames * 2];
-            for (int i = 0; i < outFrames; i++)
+            var directOut = new byte[srcFrames * 4];
+            for (int f = 0; f < srcFrames; f++)
             {
-                double srcPos = i / ratio;
-                int i0 = Math.Min((int)srcPos, srcFrames - 1);
-                int i1 = Math.Min(i0 + 1, srcFrames - 1);
-                float frac = (float)(srcPos - i0);
-                resampled[i * 2] = stereo[i0 * 2] + (stereo[i1 * 2] - stereo[i0 * 2]) * frac;
-                resampled[i * 2 + 1] = stereo[i0 * 2 + 1] + (stereo[i1 * 2 + 1] - stereo[i0 * 2 + 1]) * frac;
+                WriteDitheredPcm16(leftBuf[_historyCount + f], directOut, f * 4);
+                WriteDitheredPcm16(rightBuf[_historyCount + f], directOut, f * 4 + 2);
             }
+            UpdateResampleHistory(leftBuf, rightBuf, totalFrames);
+            return directOut;
         }
 
-        var output = new byte[outFrames * 4];
-        for (int i = 0; i < outFrames * 2; i++)
+        // Stateful continuous 4-point Catmull-Rom / Hermite resampler
+        double step = (double)wf.SampleRate / TargetSampleRate;
+        int maxValidIndex = totalFrames - 2;
+        if (_historyCount == 0 && totalFrames >= 4)
         {
-            int pcm = (int)Math.Round(Math.Clamp(resampled[i], -1f, 1f) * 32767f);
-            short s = (short)Math.Clamp(pcm, short.MinValue, short.MaxValue);
-            output[i * 2] = (byte)(s & 0xFF);
-            output[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+            _resamplePos = 1.0;
         }
-        return output;
+
+        var outSamples = new List<float>(srcFrames * 2 + 16);
+        while (_resamplePos < maxValidIndex)
+        {
+            int i1 = (int)_resamplePos;
+            int i0 = Math.Max(0, i1 - 1);
+            int i2 = Math.Min(totalFrames - 1, i1 + 1);
+            int i3 = Math.Min(totalFrames - 1, i1 + 2);
+            float t = (float)(_resamplePos - i1);
+
+            outSamples.Add(HermiteInterpolate(leftBuf[i0], leftBuf[i1], leftBuf[i2], leftBuf[i3], t));
+            outSamples.Add(HermiteInterpolate(rightBuf[i0], rightBuf[i1], rightBuf[i2], rightBuf[i3], t));
+            _resamplePos += step;
+        }
+
+        int newHistory = Math.Min(4, totalFrames);
+        int historyStart = totalFrames - newHistory;
+        _resamplePos -= historyStart;
+        if (_resamplePos < 0.0) _resamplePos = 0.0;
+        UpdateResampleHistory(leftBuf, rightBuf, totalFrames);
+
+        var resampledOut = new byte[outSamples.Count * 2];
+        for (int i = 0; i < outSamples.Count; i++)
+        {
+            WriteDitheredPcm16(outSamples[i], resampledOut, i * 2);
+        }
+        return resampledOut;
+    }
+
+    private void UpdateResampleHistory(float[] leftBuf, float[] rightBuf, int totalFrames)
+    {
+        int copyCount = Math.Min(4, totalFrames);
+        int start = totalFrames - copyCount;
+        for (int i = 0; i < copyCount; i++)
+        {
+            _historyLeft[i] = leftBuf[start + i];
+            _historyRight[i] = rightBuf[start + i];
+        }
+        _historyCount = copyCount;
+    }
+
+    private static float HermiteInterpolate(float y0, float y1, float y2, float y3, float t)
+    {
+        float c0 = y1;
+        float c1 = 0.5f * (y2 - y0);
+        float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+        return ((c3 * t + c2) * t + c1) * t + c0;
+    }
+
+    private static float SoftLimit(float sample)
+    {
+        float abs = Math.Abs(sample);
+        if (abs <= 0.96f) return sample;
+        // Smooth asymptotic knee from 0.96 -> 1.0 instead of harsh hard-clipping
+        float excess = abs - 0.96f;
+        float limited = 0.96f + 0.04f * (float)Math.Tanh(excess / 0.04f);
+        return sample >= 0f ? limited : -limited;
+    }
+
+    private void WriteDitheredPcm16(float sample, byte[] dest, int offset)
+    {
+        // Fast TPDF dither (+/- 1 LSB triangular noise) eliminates 16-bit quantization harshness
+        float r1 = NextUniformUnit();
+        float r2 = NextUniformUnit();
+        float dither = (r1 - r2) / 32768f;
+        float clamped = Math.Clamp(SoftLimit(sample) + dither, -1f, 1f);
+        int pcm = (int)Math.Round(clamped * 32767f);
+        short s = (short)Math.Clamp(pcm, short.MinValue, short.MaxValue);
+        dest[offset] = (byte)(s & 0xFF);
+        dest[offset + 1] = (byte)((s >> 8) & 0xFF);
+    }
+
+    private float NextUniformUnit()
+    {
+        // Xorshift32
+        uint x = _ditherRng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        _ditherRng = x;
+        return (x & 0xFFFFFF) / 16777216f;
     }
 
     private static float ReadSampleNormalized(byte[] buf, int offset, int bytesPerSample, bool isFloat)

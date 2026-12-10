@@ -18,11 +18,12 @@ data class BufferStats(
     val bufferFillMs: Float,
     val jitterMs: Float,
     val packetLossPercent: Float,
-    val amplitude: Float
+    val amplitude: Float,
+    val lostPacketCount: Int = 0
 )
 
 /**
- * Sequence-ordered jitter buffer for incoming WaveLink UDP PCM packets.
+ * Sequence-ordered jitter buffer for incoming WaveLink PCM packets.
  * Packet header (20 bytes, big-endian):
  *   0..3  : Magic "WLAK"
  *   4..7  : uint32 sequence number
@@ -33,7 +34,7 @@ data class BufferStats(
  *   20..N : 16-bit signed little-endian PCM payload
  */
 class JitterRingBuffer(
-    initialTargetMs: Int = 20,
+    initialTargetMs: Int = 50,
     private val sampleRateHz: Int = 48000,
     private val channels: Int = 2
 ) {
@@ -67,14 +68,15 @@ class JitterRingBuffer(
     }
 
     private val lock = Any()
-    private val packets = ArrayDeque<DecodedAudioPacket>(64)
+    private val packets = ArrayDeque<DecodedAudioPacket>(96)
 
     @Volatile
     var targetBufferMs: Int = initialTargetMs
         set(value) {
-            field = value.coerceIn(5, 160)
+            field = value.coerceIn(10, 160)
         }
 
+    private var isBuffering: Boolean = true
     private var lastPolledSeq: Long = -1L
     private var lastArrivalNs: Long = 0L
     private var lastSenderTsUs: Long = 0L
@@ -83,6 +85,7 @@ class JitterRingBuffer(
 
     private var playedWindowCount: Int = 0
     private var lostWindowCount: Int = 0
+    private var lostTotalCount: Int = 0
     private var lossPercent: Float = 0f
 
     private val bytesPerMs: Float = (sampleRateHz * channels * 2) / 1000f
@@ -90,6 +93,7 @@ class JitterRingBuffer(
     fun reset() {
         synchronized(lock) {
             packets.clear()
+            isBuffering = true
             lastPolledSeq = -1L
             lastArrivalNs = 0L
             lastSenderTsUs = 0L
@@ -97,6 +101,7 @@ class JitterRingBuffer(
             lastAmplitude = 0f
             playedWindowCount = 0
             lostWindowCount = 0
+            lostTotalCount = 0
             lossPercent = 0f
         }
     }
@@ -120,17 +125,28 @@ class JitterRingBuffer(
                 return
             }
 
-            if (packets.isEmpty() || packet.sequence > packets.last().sequence) {
-                packets.addLast(packet)
+            // Smooth clock-drift compensation: gently blend and trim 1 stereo frame (4 bytes)
+            // when buffer exceeds 1.45x target instead of abruptly dropping an entire 5ms packet.
+            val currentBytes = bufferedBytesLocked()
+            val driftThresholdBytes = (targetBufferMs * 1.45f * bytesPerMs).toInt()
+            val frameBytes = channels * 2
+            val effectivePacket = if (currentBytes > driftThresholdBytes && packet.pcmBytes.size >= frameBytes * 4) {
+                trimOneFrameSmoothly(packet, frameBytes)
             } else {
-                val idx = packets.indexOfFirst { it.sequence >= packet.sequence }
-                if (idx >= 0 && packets[idx].sequence != packet.sequence) {
-                    packets.add(idx, packet)
+                packet
+            }
+
+            if (packets.isEmpty() || effectivePacket.sequence > packets.last().sequence) {
+                packets.addLast(effectivePacket)
+            } else {
+                val idx = packets.indexOfFirst { it.sequence >= effectivePacket.sequence }
+                if (idx >= 0 && packets[idx].sequence != effectivePacket.sequence) {
+                    packets.add(idx, effectivePacket)
                 }
             }
 
-            // Prevent runaway latency buildup: trim oldest if buffer exceeds target * 2.5
-            val maxBytes = ((targetBufferMs * 2.5f).coerceAtLeast(25f) * bytesPerMs).toInt()
+            // Hard safety ceiling for bursty network spikes: trim oldest if buffer exceeds target * 2.8
+            val maxBytes = ((targetBufferMs * 2.8f).coerceAtLeast(40f) * bytesPerMs).toInt()
             var totalBytes = bufferedBytesLocked()
             while (totalBytes > maxBytes && packets.size > 1) {
                 val dropped = packets.removeFirst()
@@ -142,15 +158,24 @@ class JitterRingBuffer(
 
     fun pollForPlayback(): ByteArray? {
         synchronized(lock) {
-            if (packets.isEmpty()) return null
-            val currentBufferedMs = bufferedBytesLocked() / bytesPerMs
-            // Wait until initial prefill reaches at least 55% of target when draining from a single packet
-            if (packets.size == 1 && currentBufferedMs < targetBufferMs * 0.55f) {
+            if (packets.isEmpty()) {
+                isBuffering = true
                 return null
             }
+
+            if (isBuffering) {
+                val prefillBytes = ((targetBufferMs * 0.85f).coerceAtLeast(5f) * bytesPerMs).toInt()
+                if (bufferedBytesLocked() < prefillBytes) {
+                    return null
+                }
+                isBuffering = false
+            }
+
             val next = packets.removeFirst()
             if (lastPolledSeq != -1L && next.sequence > lastPolledSeq + 1) {
-                lostWindowCount += (next.sequence - lastPolledSeq - 1).toInt().coerceAtMost(50)
+                val missed = (next.sequence - lastPolledSeq - 1).toInt().coerceAtMost(50)
+                lostWindowCount += missed
+                lostTotalCount += missed
             }
             lastPolledSeq = next.sequence
             playedWindowCount++
@@ -171,9 +196,29 @@ class JitterRingBuffer(
                 bufferFillMs = fillMs,
                 jitterMs = jitterEmaMs,
                 packetLossPercent = lossPercent,
-                amplitude = lastAmplitude
+                amplitude = lastAmplitude,
+                lostPacketCount = lostTotalCount
             )
         }
+    }
+
+    private fun trimOneFrameSmoothly(packet: DecodedAudioPacket, frameBytes: Int): DecodedAudioPacket {
+        val src = packet.pcmBytes
+        val newLen = src.size - frameBytes
+        val trimmed = src.copyOf(newLen)
+        // Average the new final stereo frame with the discarded trailing frame to prevent any step click
+        if (newLen >= frameBytes) {
+            for (ch in 0 until channels) {
+                val offsetNew = newLen - frameBytes + (ch * 2)
+                val offsetDiscarded = newLen + (ch * 2)
+                val s1 = ((src[offsetNew + 1].toInt() shl 8) or (src[offsetNew].toInt() and 0xFF))
+                val s2 = ((src[offsetDiscarded + 1].toInt() shl 8) or (src[offsetDiscarded].toInt() and 0xFF))
+                val avg = (s1 + s2) / 2
+                trimmed[offsetNew] = (avg and 0xFF).toByte()
+                trimmed[offsetNew + 1] = ((avg shr 8) and 0xFF).toByte()
+            }
+        }
+        return packet.copy(pcmBytes = trimmed)
     }
 
     private fun bufferedBytesLocked(): Int {

@@ -1,8 +1,10 @@
 package com.example.audio
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -20,7 +22,7 @@ import kotlinx.coroutines.launch
  * Captures either Android internal media playback (AudioPlaybackCapture, API 29+)
  * or the phone microphone (AudioRecord) at 48 kHz 16-bit PCM and emits 5 ms WLAK frames.
  */
-class PhoneAudioCaptureEngine {
+class PhoneAudioCaptureEngine(private val context: Context) {
 
     companion object {
         const val SAMPLE_RATE = 48000
@@ -81,16 +83,17 @@ class PhoneAudioCaptureEngine {
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(STEREO_FRAME_BYTES * 4)
+                ).coerceAtLeast(STEREO_FRAME_BYTES * 8)
 
                 AudioRecord.Builder()
                     .setAudioFormat(formatStereo)
-                    .setBufferSizeInBytes(minBuf)
+                    .setBufferSizeInBytes(maxOf(minBuf * 2, STEREO_FRAME_BYTES * 8))
                     .setAudioPlaybackCaptureConfig(captureConfig)
                     .build()
             }
 
             PhoneAudioSource.MICROPHONE -> {
+                val micSource = resolveWidebandMicSource()
                 val minStereo = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_STEREO,
@@ -99,11 +102,11 @@ class PhoneAudioCaptureEngine {
                 val stereoAttempt = if (minStereo > 0) {
                     runCatching {
                         AudioRecord(
-                            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                            micSource,
                             SAMPLE_RATE,
                             AudioFormat.CHANNEL_IN_STEREO,
                             AudioFormat.ENCODING_PCM_16BIT,
-                            maxOf(minStereo, STEREO_FRAME_BYTES * 4)
+                            maxOf(minStereo * 2, STEREO_FRAME_BYTES * 8)
                         )
                     }.getOrNull()?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }
                 } else {
@@ -118,13 +121,13 @@ class PhoneAudioCaptureEngine {
                         SAMPLE_RATE,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT
-                    ).coerceAtLeast(MONO_FRAME_BYTES * 4)
+                    ).coerceAtLeast(MONO_FRAME_BYTES * 8)
                     AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        micSource,
                         SAMPLE_RATE,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
-                        minMono
+                        maxOf(minMono * 2, MONO_FRAME_BYTES * 8)
                     )
                 }
             }
@@ -141,7 +144,7 @@ class PhoneAudioCaptureEngine {
         sequenceNumber = 0L
 
         captureJob = scope.launch(Dispatchers.IO) {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             try {
                 record.startRecording()
                 val monoBuf = ByteArray(MONO_FRAME_BYTES)
@@ -164,13 +167,12 @@ class PhoneAudioCaptureEngine {
 
                     val amp = WavePacketCodec.computeRmsAmplitude(stereoBuf, readBytes)
                     latestAmplitude = (latestAmplitude * 0.4f) + (amp * 0.6f)
-                    val isSilence = amp < 0.002f
                     val packet = WavePacketCodec.encodeAudioPacket(
                         sequence = ++sequenceNumber,
                         timestampUs = System.nanoTime() / 1000L,
                         sampleRateHz = SAMPLE_RATE,
                         channels = CHANNELS,
-                        isSilence = isSilence,
+                        isSilence = false,
                         pcmBytes = stereoBuf,
                         pcmLength = readBytes
                     )
@@ -211,6 +213,17 @@ class PhoneAudioCaptureEngine {
         } catch (_: Exception) {
         }
         activeProjection = null
+    }
+
+    private fun resolveWidebandMicSource(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val supportsUnprocessed = am?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED)
+            if (supportsUnprocessed.equals("true", ignoreCase = true)) {
+                return MediaRecorder.AudioSource.UNPROCESSED
+            }
+        }
+        return MediaRecorder.AudioSource.MIC
     }
 
     private fun duplicateMonoToStereo(mono: ByteArray, monoBytes: Int, stereoOut: ByteArray) {

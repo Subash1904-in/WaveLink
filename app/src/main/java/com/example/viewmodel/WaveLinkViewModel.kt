@@ -44,7 +44,7 @@ data class WaveUiState(
     val savedSettings: SavedSettings = SavedSettings(),
     val windowsState: WindowsAudioState = WindowsAudioState(),
     val telemetry: StreamTelemetry = StreamTelemetry(),
-    val latencyPreset: LatencyPreset = LatencyPreset.LOW,
+    val latencyPreset: LatencyPreset = LatencyPreset.BALANCED,
     val phoneGain: Float = 1.0f,
     val isPairingSheetOpen: Boolean = false,
     val activePairingTab: PairingTab = PairingTab.AUTO_DISCOVERY,

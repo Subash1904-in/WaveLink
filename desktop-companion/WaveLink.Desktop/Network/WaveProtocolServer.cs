@@ -27,6 +27,12 @@ public sealed class WaveProtocolServer : IDisposable
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
     private Channel<byte[]>? _tcpAudioChannel;
+    private readonly Channel<byte[]> _udpAudioChannel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
+    {
+        FullMode = BoundedChannelFullMode.DropOldest,
+        SingleReader = true,
+        SingleWriter = false
+    });
     private volatile bool _useTcpAudio;
     private IPEndPoint? _targetAudioEndPoint;
     private string _connectedClientName = string.Empty;
@@ -53,6 +59,8 @@ public sealed class WaveProtocolServer : IDisposable
     public void Start()
     {
         _audioUdp = new UdpClient(AudioPort);
+        _audioUdp.Client.SendBufferSize = 256 * 1024;
+        _audioUdp.Client.ReceiveBufferSize = 256 * 1024;
         _tcpListener = new TcpListener(IPAddress.Any, ControlPort);
         _tcpListener.Start();
 
@@ -61,6 +69,7 @@ public sealed class WaveProtocolServer : IDisposable
 
         _ = Task.Run(() => BroadcastBeaconLoopAsync(_cts.Token));
         _ = Task.Run(() => ListenUdpAudioLoopAsync(_cts.Token));
+        _ = Task.Run(() => UdpAudioSendLoopAsync(_cts.Token));
         _ = Task.Run(() => AcceptClientsLoopAsync(_cts.Token));
         _ = Task.Run(() => AcceptTcpAudioLoopAsync(_cts.Token));
     }
@@ -218,7 +227,7 @@ public sealed class WaveProtocolServer : IDisposable
                     return;
                 }
 
-                localChannel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(32)
+                localChannel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
                 {
                     FullMode = BoundedChannelFullMode.DropOldest,
                     SingleReader = true,
@@ -241,6 +250,7 @@ public sealed class WaveProtocolServer : IDisposable
         }
         finally
         {
+            localChannel?.Writer.TryComplete();
             if (ReferenceEquals(_tcpAudioChannel, localChannel))
             {
                 _tcpAudioChannel = null;
@@ -409,7 +419,7 @@ public sealed class WaveProtocolServer : IDisposable
 
     private void OnAudioPacketReady(byte[] packet, int length)
     {
-        if (!_streamingEnabled) return;
+        if (!_streamingEnabled || length <= 0) return;
 
         var tcpChan = _tcpAudioChannel;
         if (_useTcpAudio && tcpChan != null)
@@ -420,11 +430,33 @@ public sealed class WaveProtocolServer : IDisposable
             return;
         }
 
-        var ep = _targetAudioEndPoint;
-        if (ep == null || _audioUdp == null) return;
+        if (_targetAudioEndPoint == null || _audioUdp == null) return;
+        var udpCopy = new byte[length];
+        Buffer.BlockCopy(packet, 0, udpCopy, 0, length);
+        _udpAudioChannel.Writer.TryWrite(udpCopy);
+    }
+
+    private async Task UdpAudioSendLoopAsync(CancellationToken ct)
+    {
         try
         {
-            _audioUdp.Send(packet, length, ep);
+            await foreach (var packet in _udpAudioChannel.Reader.ReadAllAsync(ct))
+            {
+                if (!_streamingEnabled || _useTcpAudio) continue;
+                var ep = _targetAudioEndPoint;
+                var udp = _audioUdp;
+                if (ep == null || udp == null) continue;
+                try
+                {
+                    await udp.SendAsync(packet, packet.Length, ep);
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch
         {
@@ -537,6 +569,8 @@ public sealed class WaveProtocolServer : IDisposable
         _cts.Cancel();
         _audioEngine.PacketReady -= OnAudioPacketReady;
         _audioEngine.VolumeChanged -= OnWindowsVolumeChanged;
+        _udpAudioChannel.Writer.TryComplete();
+        _tcpAudioChannel?.Writer.TryComplete();
         _tcpListener?.Stop();
         _audioTcpListener?.Stop();
         _audioUdp?.Dispose();

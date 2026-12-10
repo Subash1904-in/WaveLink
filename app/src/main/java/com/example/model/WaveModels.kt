@@ -24,10 +24,10 @@ enum class LatencyPreset(
     val targetMs: Int,
     val subtitle: String
 ) {
-    ULTRA_LOW("Ultra", 10, "10 ms • 5 GHz ideal"),
-    LOW("Low", 20, "20 ms • Gaming"),
-    BALANCED("Balanced", 40, "40 ms • Everyday"),
-    STABLE("Stable", 80, "80 ms • Busy Wi-Fi")
+    ULTRA_LOW("Ultra", 15, "15 ms • 5 GHz close"),
+    LOW("Low", 30, "30 ms • Responsive"),
+    BALANCED("Balanced", 50, "50 ms • Hi-Fi default"),
+    STABLE("Studio", 100, "100 ms • Lossless")
 }
 
 data class DiscoveredHost(

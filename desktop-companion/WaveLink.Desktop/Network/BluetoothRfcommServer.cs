@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using WaveLink.Desktop.Audio;
 using Windows.Devices.Bluetooth.Rfcomm;
 using Windows.Networking.Sockets;
@@ -22,6 +23,8 @@ public sealed class BluetoothRfcommServer : IDisposable
     private StreamSocketListener? _listener;
     private StreamSocket? _activeSocket;
     private Stream? _writeStream;
+    private Channel<byte[]>? _btAudioChannel;
+    private CancellationTokenSource? _btSendCts;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
     private bool _pcToPhoneStreaming;
@@ -72,6 +75,7 @@ public sealed class BluetoothRfcommServer : IDisposable
     private async void OnConnectionReceived(StreamSocketListener sender, StreamSocketListenerConnectionReceivedEventArgs args)
     {
         var socket = args.Socket;
+        _btSendCts?.Cancel();
         _activeSocket?.Dispose();
         _activeSocket = socket;
 
@@ -106,6 +110,17 @@ public sealed class BluetoothRfcommServer : IDisposable
             {
                 clientName = nameEl.GetString() ?? clientName;
             }
+
+            var btChannel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(48)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = false
+            });
+            var sendCts = new CancellationTokenSource();
+            _btAudioChannel = btChannel;
+            _btSendCts = sendCts;
+            _ = Task.Run(() => AudioSendLoopAsync(btChannel, sendCts.Token));
 
             await SendFrameAsync(FrameControl, Encoding.UTF8.GetBytes(_buildStateJson("WELCOME")));
             ClientConnectionChanged?.Invoke($"{clientName} (BT)");
@@ -186,6 +201,9 @@ public sealed class BluetoothRfcommServer : IDisposable
         finally
         {
             _pcToPhoneStreaming = false;
+            _btSendCts?.Cancel();
+            _btAudioChannel?.Writer.TryComplete();
+            _btAudioChannel = null;
             _audioEngine.StopCapture();
             _audioEngine.StopSpeakerPlayback();
             _writeStream = null;
@@ -196,12 +214,30 @@ public sealed class BluetoothRfcommServer : IDisposable
         }
     }
 
+    private async Task AudioSendLoopAsync(Channel<byte[]> channel, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var packet in channel.Reader.ReadAllAsync(ct))
+            {
+                if (_pcToPhoneStreaming && _writeStream != null)
+                {
+                    await SendFrameAsync(FrameAudio, packet);
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
     private void OnAudioPacketReady(byte[] packet, int length)
     {
-        if (!_pcToPhoneStreaming || _writeStream == null) return;
+        var chan = _btAudioChannel;
+        if (!_pcToPhoneStreaming || _writeStream == null || chan == null) return;
         var copy = new byte[length];
         Buffer.BlockCopy(packet, 0, copy, 0, length);
-        _ = SendFrameAsync(FrameAudio, copy);
+        chan.Writer.TryWrite(copy);
     }
 
     private void OnWindowsVolumeChanged(float volume, bool muted)

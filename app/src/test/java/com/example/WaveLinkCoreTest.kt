@@ -138,4 +138,40 @@ class WaveLinkCoreTest {
         assertEquals(150L, tele.packetsTransferred)
         assertEquals(25, tele.totalEstimatedLatencyMs)
     }
+
+    @Test
+    fun `drains steady state packets without single-packet stall and tracks lost count`() {
+        val buffer = JitterRingBuffer(initialTargetMs = 20) // prefill threshold = 17ms = 4 packets (20ms)
+        val p1 = JitterRingBuffer.parsePacket(buildPacket(1, 5000L, 4000), 980)!!
+        val p2 = JitterRingBuffer.parsePacket(buildPacket(2, 10000L, 4000), 980)!!
+        val p3 = JitterRingBuffer.parsePacket(buildPacket(3, 15000L, 4000), 980)!!
+        val p4 = JitterRingBuffer.parsePacket(buildPacket(4, 20000L, 4000), 980)!!
+
+        buffer.offer(p1, 1_000_000L)
+        buffer.offer(p2, 6_000_000L)
+        buffer.offer(p3, 11_000_000L)
+        // Before reaching prefill target, playback waits cleanly
+        assertNull(buffer.pollForPlayback())
+
+        buffer.offer(p4, 16_000_000L)
+        // Once prefilled, ALL queued packets drain cleanly including the final single packet
+        assertNotNull(buffer.pollForPlayback())
+        assertNotNull(buffer.pollForPlayback())
+        assertNotNull(buffer.pollForPlayback())
+        assertNotNull(buffer.pollForPlayback())
+        // Only after truly emptying does it enter rebuffering
+        assertNull(buffer.pollForPlayback())
+
+        // Sequence gap of 3 packets (5, 6, 7 missing -> 8 arrives) increments lostPacketCount once prefilled
+        val p8 = JitterRingBuffer.parsePacket(buildPacket(8, 40000L, 4000), 980)!!
+        val p9 = JitterRingBuffer.parsePacket(buildPacket(9, 45000L, 4000), 980)!!
+        val p10 = JitterRingBuffer.parsePacket(buildPacket(10, 50000L, 4000), 980)!!
+        val p11 = JitterRingBuffer.parsePacket(buildPacket(11, 55000L, 4000), 980)!!
+        buffer.offer(p8, 36_000_000L)
+        buffer.offer(p9, 41_000_000L)
+        buffer.offer(p10, 46_000_000L)
+        buffer.offer(p11, 51_000_000L)
+        assertNotNull(buffer.pollForPlayback())
+        assertEquals(3, buffer.snapshotStats().lostPacketCount)
+    }
 }
