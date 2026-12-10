@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Speaker
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -176,9 +177,17 @@ fun WindowsControlDeck(
                 modifier = Modifier.weight(1f)
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Speaker,
+                    imageVector = if (isConnected && windowsState.phoneOutputActive) {
+                        Icons.Rounded.Smartphone
+                    } else {
+                        Icons.Rounded.Speaker
+                    },
                     contentDescription = stringResource(R.string.cd_device_switcher),
-                    tint = MaterialTheme.colorScheme.secondary,
+                    tint = if (isConnected && windowsState.phoneOutputActive) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.secondary
+                    },
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
@@ -199,6 +208,17 @@ fun WindowsControlDeck(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (isConnected && windowsState.phoneOutputActive) {
+                        Text(
+                            text = if (windowsState.hasVirtualDriver) {
+                                "PC speakers silenced via virtual driver"
+                            } else {
+                                "Install VB-Cable on PC to silence speakers"
+                            },
+                            style = WaveTelemetryText.MicroLabel,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
             Icon(

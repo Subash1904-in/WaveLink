@@ -16,6 +16,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -26,7 +27,11 @@ import java.net.InetSocketAddress
 import java.net.Socket
 
 sealed interface ControlEvent {
-    data class Authenticated(val hostName: String, val audioState: WindowsAudioState) : ControlEvent
+    data class Authenticated(
+        val hostName: String,
+        val audioState: WindowsAudioState,
+        val audioTcpPort: Int = 49203
+    ) : ControlEvent
     data class AuthFailed(val reason: String) : ControlEvent
     data class StateUpdated(val audioState: WindowsAudioState) : ControlEvent
     data class RttMeasured(val rttMs: Float) : ControlEvent
@@ -72,7 +77,7 @@ class WaveControlClient {
                     put("clientName", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
                     put("udpPort", localUdpPort)
                 }
-                sendRawLocked(hello.toString())
+                sendJson(hello)
 
                 // Wait for first line (WELCOME or AUTH_ERROR)
                 val firstLine = reader.readLine()
@@ -87,7 +92,8 @@ class WaveControlClient {
                         _isConnected.value = true
                         val state = parseAudioState(firstJson)
                         val resolvedName = firstJson.optString("hostName").ifBlank { host.name }
-                        onEvent(ControlEvent.Authenticated(resolvedName, state))
+                        val audioTcpPort = firstJson.optInt("audioTcpPort", host.controlPort + 2)
+                        onEvent(ControlEvent.Authenticated(resolvedName, state, audioTcpPort))
 
                         // Start RTT ping loop
                         pingJob = launch {
@@ -147,11 +153,21 @@ class WaveControlClient {
         }
     }
 
-    suspend fun sendStartStream(localUdpPort: Int, direction: com.example.model.StreamDirection = com.example.model.StreamDirection.PC_TO_PHONE) {
+    suspend fun sendStartStream(
+        localUdpPort: Int,
+        direction: com.example.model.StreamDirection = com.example.model.StreamDirection.PC_TO_PHONE
+    ) {
         sendJson(JSONObject().apply {
             put("type", "START_STREAM")
             put("udpPort", localUdpPort)
             put("direction", direction.name)
+        })
+    }
+
+    suspend fun sendAudioTransportMode(mode: String) {
+        sendJson(JSONObject().apply {
+            put("type", "AUDIO_TRANSPORT")
+            put("mode", mode)
         })
     }
 
@@ -194,8 +210,11 @@ class WaveControlClient {
     }
 
     private suspend fun sendJson(json: JSONObject) {
-        sendMutex.withLock {
-            sendRawLocked(json.toString())
+        val payload = json.toString()
+        withContext(Dispatchers.IO) {
+            sendMutex.withLock {
+                sendRawLocked(payload)
+            }
         }
     }
 
@@ -227,6 +246,8 @@ class WaveControlClient {
         val vol = json.optDouble("volume", 0.75).toFloat().coerceIn(0f, 1f)
         val muted = json.optBoolean("muted", false)
         val activeId = json.optString("activeDeviceId", "")
+        val hasVirtualDriver = json.optBoolean("hasVirtualDriver", false)
+        val phoneOutputActive = json.optBoolean("phoneOutputActive", false)
         val devicesArr = json.optJSONArray("devices") ?: JSONArray()
         val devices = buildList {
             for (i in 0 until devicesArr.length()) {
@@ -238,7 +259,8 @@ class WaveControlClient {
                         WindowsAudioDevice(
                             id = id,
                             name = name,
-                            isDefault = obj.optBoolean("isDefault", false)
+                            isDefault = obj.optBoolean("isDefault", false),
+                            isPhoneEndpoint = obj.optBoolean("isPhoneEndpoint", false) || id == "wavelink://phone-wifi"
                         )
                     )
                 }
@@ -253,6 +275,8 @@ class WaveControlClient {
             isMuted = muted,
             activeDeviceId = activeId,
             activeDeviceName = activeName,
+            hasVirtualDriver = hasVirtualDriver,
+            phoneOutputActive = phoneOutputActive,
             devices = devices
         )
     }

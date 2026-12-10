@@ -3,15 +3,16 @@ package com.example
 import com.example.audio.JitterRingBuffer
 import com.example.audio.WavePacketCodec
 import com.example.model.QrPairingPayload
+import com.example.model.StreamTelemetry
+import com.example.model.WindowsAudioDevice
+import com.example.model.WindowsAudioState
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -19,8 +20,6 @@ import java.io.DataOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
 class WaveLinkCoreTest {
 
     private fun buildPacket(seq: Int, tsUs: Long, pcmValue: Short): ByteArray {
@@ -107,5 +106,36 @@ class WaveLinkCoreTest {
         assertEquals("STUDIO-PC", parsed.name)
 
         assertNull(QrPairingPayload.parse("https://example.com"))
+    }
+
+    @Test
+    fun `tracks connected wifi phone as windows output device and telemetry protocol`() {
+        val phoneDevice = WindowsAudioDevice(
+            id = "wavelink://phone-wifi",
+            name = "Phone: Pixel 8 (WaveLink Wi-Fi)",
+            isDefault = true,
+            isPhoneEndpoint = true
+        )
+        val speakerDevice = WindowsAudioDevice(
+            id = "{0.0.0.00000000}.{abc}",
+            name = "Speakers (Realtek Audio)",
+            isDefault = false,
+            isPhoneEndpoint = false
+        )
+        val state = WindowsAudioState(
+            activeDeviceId = phoneDevice.id,
+            activeDeviceName = phoneDevice.name,
+            hasVirtualDriver = true,
+            phoneOutputActive = true,
+            devices = listOf(phoneDevice, speakerDevice)
+        )
+        assertTrue(state.phoneOutputActive)
+        assertTrue(state.devices.first().isPhoneEndpoint)
+        assertFalse(state.devices.last().isPhoneEndpoint)
+
+        val tele = StreamTelemetry(networkRttMs = 10f, bufferFillMs = 20f, protocolLabel = "TCP", packetsTransferred = 150L)
+        assertEquals("TCP", tele.protocolLabel)
+        assertEquals(150L, tele.packetsTransferred)
+        assertEquals(25, tele.totalEstimatedLatencyMs)
     }
 }

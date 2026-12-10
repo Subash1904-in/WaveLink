@@ -4,10 +4,11 @@ using NAudio.Wave;
 
 namespace WaveLink.Desktop.Audio;
 
-public sealed record AudioEndpointInfo(string Id, string Name, bool IsDefault);
+public sealed record AudioEndpointInfo(string Id, string Name, bool IsDefault, bool IsPhoneEndpoint = false);
 
 public sealed class WasapiAudioEngine : IDisposable
 {
+    public const string PhoneWifiEndpointId = "wavelink://phone-wifi";
     public const int TargetSampleRate = 48000;
     public const int TargetChannels = 2;
     public const int FrameSamplesPerPacket = 240; // 5 ms @ 48 kHz
@@ -19,33 +20,159 @@ public sealed class WasapiAudioEngine : IDisposable
     private WasapiLoopbackCapture? _capture;
     private WasapiOut? _speakerOut;
     private BufferedWaveProvider? _playbackBuffer;
+    private System.Threading.Timer? _keepaliveTimer;
     private readonly object _captureLock = new();
+    private readonly object _emitLock = new();
 
     private readonly byte[] _pcmAccumulator = new byte[PcmBytesPerPacket * 8];
+    private readonly byte[] _silencePcm = new byte[PcmBytesPerPacket];
     private int _accumOffset;
     private uint _sequenceNumber;
+    private long _lastPacketTickMs;
+    private long _packetsEmitted;
 
-    public string ActiveDeviceId { get; private set; } = string.Empty;
+    private string? _savedPhysicalDeviceId;
+    private string _captureEndpointId = string.Empty;
+
+    public string ActiveDeviceId => RouteAudioToPhoneOutput ? PhoneWifiEndpointId : _captureEndpointId;
+    public string? ConnectedWifiPhoneName { get; private set; }
+    public bool RouteAudioToPhoneOutput { get; private set; }
+    public string? VirtualDriverDeviceId { get; private set; }
+    public string? VirtualDriverName { get; private set; }
+    public bool HasVirtualDriver => !string.IsNullOrWhiteSpace(VirtualDriverDeviceId);
+    public bool SilencePcSpeakersWhenStreaming { get; set; } = true;
+    public long PacketsEmitted => Interlocked.Read(ref _packetsEmitted);
 
     public event Action<byte[], int>? PacketReady;
     public event Action<float, bool>? VolumeChanged;
+    public event Action? DevicesChanged;
 
     public WasapiAudioEngine()
     {
+        RefreshVirtualDriver();
         var defaultDevice = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-        SelectDevice(defaultDevice.ID);
+        if (AudioDeviceSwitcher.IsVirtualDeviceName(defaultDevice.FriendlyName))
+        {
+            var firstPhysical = FindFirstPhysicalDevice();
+            _savedPhysicalDeviceId = firstPhysical?.ID ?? defaultDevice.ID;
+        }
+        else
+        {
+            _savedPhysicalDeviceId = defaultDevice.ID;
+        }
+        SelectPhysicalDeviceLocked(defaultDevice.ID, setSystemDefault: false);
+    }
+
+    public void RefreshVirtualDriver()
+    {
+        var virt = AudioDeviceSwitcher.FindVirtualAudioDevice(_enumerator);
+        VirtualDriverDeviceId = virt?.Id;
+        VirtualDriverName = virt?.Name;
     }
 
     public IReadOnlyList<AudioEndpointInfo> GetOutputDevices()
     {
-        var defaultId = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia).ID;
+        string defaultId = string.Empty;
+        try
+        {
+            defaultId = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia).ID;
+        }
+        catch
+        {
+        }
+
         var collection = _enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-        var list = new List<AudioEndpointInfo>(collection.Count);
+        var list = new List<AudioEndpointInfo>(collection.Count + 1);
+
+        if (!string.IsNullOrWhiteSpace(ConnectedWifiPhoneName))
+        {
+            list.Add(new AudioEndpointInfo(
+                PhoneWifiEndpointId,
+                $"Phone: {ConnectedWifiPhoneName} (WaveLink Wi-Fi)",
+                RouteAudioToPhoneOutput,
+                IsPhoneEndpoint: true
+            ));
+        }
+
         foreach (var dev in collection)
         {
-            list.Add(new AudioEndpointInfo(dev.ID, dev.FriendlyName, dev.ID == defaultId));
+            list.Add(new AudioEndpointInfo(
+                dev.ID,
+                dev.FriendlyName,
+                !RouteAudioToPhoneOutput && dev.ID == defaultId,
+                IsPhoneEndpoint: false
+            ));
         }
         return list;
+    }
+
+    public void SetConnectedWifiPhone(string? phoneName)
+    {
+        lock (_captureLock)
+        {
+            ConnectedWifiPhoneName = string.IsNullOrWhiteSpace(phoneName) ? null : phoneName.Trim();
+            if (ConnectedWifiPhoneName == null && RouteAudioToPhoneOutput)
+            {
+                RestorePhysicalOutputLocked(targetDeviceId: null);
+            }
+        }
+        DevicesChanged?.Invoke();
+    }
+
+    public void ActivatePhoneOutput()
+    {
+        lock (_captureLock)
+        {
+            RefreshVirtualDriver();
+
+            if (!RouteAudioToPhoneOutput &&
+                !string.IsNullOrWhiteSpace(_captureEndpointId) &&
+                _captureEndpointId != VirtualDriverDeviceId)
+            {
+                _savedPhysicalDeviceId = _captureEndpointId;
+            }
+
+            RouteAudioToPhoneOutput = true;
+
+            if (SilencePcSpeakersWhenStreaming && !string.IsNullOrWhiteSpace(VirtualDriverDeviceId))
+            {
+                AudioDeviceSwitcher.TrySetDefaultDevice(VirtualDriverDeviceId);
+                if (_captureEndpointId != VirtualDriverDeviceId)
+                {
+                    SelectPhysicalDeviceLocked(VirtualDriverDeviceId, setSystemDefault: false);
+                }
+            }
+        }
+        DevicesChanged?.Invoke();
+    }
+
+    public void RestorePhysicalOutput(string? targetDeviceId = null)
+    {
+        lock (_captureLock)
+        {
+            RestorePhysicalOutputLocked(targetDeviceId);
+        }
+        DevicesChanged?.Invoke();
+    }
+
+    private void RestorePhysicalOutputLocked(string? targetDeviceId)
+    {
+        RouteAudioToPhoneOutput = false;
+        string? restoreId = !string.IsNullOrWhiteSpace(targetDeviceId)
+            ? targetDeviceId
+            : _savedPhysicalDeviceId;
+
+        if (string.IsNullOrWhiteSpace(restoreId) || restoreId == VirtualDriverDeviceId)
+        {
+            restoreId = FindFirstPhysicalDevice()?.ID;
+        }
+
+        if (!string.IsNullOrWhiteSpace(restoreId))
+        {
+            AudioDeviceSwitcher.TrySetDefaultDevice(restoreId);
+            SelectPhysicalDeviceLocked(restoreId, setSystemDefault: false);
+            _savedPhysicalDeviceId = restoreId;
+        }
     }
 
     public float GetMasterVolume()
@@ -88,27 +215,65 @@ public sealed class WasapiAudioEngine : IDisposable
 
     public void SelectDevice(string deviceId)
     {
+        if (deviceId == PhoneWifiEndpointId)
+        {
+            ActivatePhoneOutput();
+            return;
+        }
+
         lock (_captureLock)
         {
-            var wasCapturing = _capture != null;
-            var wasPlaying = _speakerOut != null;
-            StopCaptureLocked();
-            StopSpeakerPlaybackLocked();
-            UnhookVolumeLocked();
+            RouteAudioToPhoneOutput = false;
+            _savedPhysicalDeviceId = deviceId;
+            SelectPhysicalDeviceLocked(deviceId, setSystemDefault: true);
+        }
+        DevicesChanged?.Invoke();
+    }
 
-            _activeDevice = _enumerator.GetDevice(deviceId);
-            ActiveDeviceId = _activeDevice.ID;
-            _activeDevice.AudioEndpointVolume.OnVolumeNotification += OnEndpointVolumeNotification;
+    private void SelectPhysicalDeviceLocked(string deviceId, bool setSystemDefault)
+    {
+        var wasCapturing = _capture != null;
+        var wasPlaying = _speakerOut != null;
+        StopCaptureLocked();
+        StopSpeakerPlaybackLocked();
+        UnhookVolumeLocked();
 
-            if (wasCapturing)
+        if (setSystemDefault)
+        {
+            AudioDeviceSwitcher.TrySetDefaultDevice(deviceId);
+        }
+
+        _activeDevice = _enumerator.GetDevice(deviceId);
+        _captureEndpointId = _activeDevice.ID;
+        _activeDevice.AudioEndpointVolume.OnVolumeNotification += OnEndpointVolumeNotification;
+
+        if (wasCapturing)
+        {
+            StartCaptureLocked();
+        }
+        if (wasPlaying)
+        {
+            StartSpeakerPlaybackLocked();
+        }
+    }
+
+    private MMDevice? FindFirstPhysicalDevice()
+    {
+        try
+        {
+            var collection = _enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+            foreach (var dev in collection)
             {
-                StartCaptureLocked();
-            }
-            if (wasPlaying)
-            {
-                StartSpeakerPlaybackLocked();
+                if (!AudioDeviceSwitcher.IsVirtualDeviceName(dev.FriendlyName))
+                {
+                    return dev;
+                }
             }
         }
+        catch
+        {
+        }
+        return null;
     }
 
     public void StartCapture()
@@ -163,15 +328,40 @@ public sealed class WasapiAudioEngine : IDisposable
     private void StartCaptureLocked()
     {
         if (_capture != null || _activeDevice == null) return;
-        _accumOffset = 0;
+        lock (_emitLock)
+        {
+            _accumOffset = 0;
+            Interlocked.Exchange(ref _packetsEmitted, 0);
+            Volatile.Write(ref _lastPacketTickMs, Environment.TickCount64);
+        }
 
         _capture = new WasapiLoopbackCapture(_activeDevice);
         _capture.DataAvailable += OnDataAvailable;
         _capture.StartRecording();
+
+        _keepaliveTimer?.Dispose();
+        _keepaliveTimer = new System.Threading.Timer(_ =>
+        {
+            if (_capture == null) return;
+            long last = Volatile.Read(ref _lastPacketTickMs);
+            if (Environment.TickCount64 - last >= 40)
+            {
+                lock (_emitLock)
+                {
+                    if (_capture != null && Environment.TickCount64 - Volatile.Read(ref _lastPacketTickMs) >= 40)
+                    {
+                        EmitPacketLocked(_silencePcm, PcmBytesPerPacket, isSilence: true);
+                    }
+                }
+            }
+        }, null, 45, 45);
     }
 
     private void StopCaptureLocked()
     {
+        _keepaliveTimer?.Dispose();
+        _keepaliveTimer = null;
+
         if (_capture == null) return;
         try
         {
@@ -245,23 +435,26 @@ public sealed class WasapiAudioEngine : IDisposable
         var pcm16 = ConvertToTargetPcm16(e.Buffer, e.BytesRecorded, wf);
         if (pcm16.Length == 0) return;
 
-        int srcOffset = 0;
-        while (srcOffset < pcm16.Length)
+        lock (_emitLock)
         {
-            int toCopy = Math.Min(pcm16.Length - srcOffset, PcmBytesPerPacket - _accumOffset);
-            Buffer.BlockCopy(pcm16, srcOffset, _pcmAccumulator, _accumOffset, toCopy);
-            _accumOffset += toCopy;
-            srcOffset += toCopy;
-
-            if (_accumOffset >= PcmBytesPerPacket)
+            int srcOffset = 0;
+            while (srcOffset < pcm16.Length)
             {
-                EmitPacket(_pcmAccumulator, PcmBytesPerPacket, isSilence: false);
-                _accumOffset = 0;
+                int toCopy = Math.Min(pcm16.Length - srcOffset, PcmBytesPerPacket - _accumOffset);
+                Buffer.BlockCopy(pcm16, srcOffset, _pcmAccumulator, _accumOffset, toCopy);
+                _accumOffset += toCopy;
+                srcOffset += toCopy;
+
+                if (_accumOffset >= PcmBytesPerPacket)
+                {
+                    EmitPacketLocked(_pcmAccumulator, PcmBytesPerPacket, isSilence: false);
+                    _accumOffset = 0;
+                }
             }
         }
     }
 
-    private void EmitPacket(byte[] pcmData, int pcmLength, bool isSilence)
+    private void EmitPacketLocked(byte[] pcmData, int pcmLength, bool isSilence)
     {
         var packet = new byte[HeaderBytes + pcmLength];
         packet[0] = (byte)'W';
@@ -277,6 +470,8 @@ public sealed class WasapiAudioEngine : IDisposable
         packet[19] = isSilence ? (byte)1 : (byte)0;
 
         Buffer.BlockCopy(pcmData, 0, packet, HeaderBytes, pcmLength);
+        Volatile.Write(ref _lastPacketTickMs, Environment.TickCount64);
+        Interlocked.Increment(ref _packetsEmitted);
         PacketReady?.Invoke(packet, packet.Length);
     }
 
@@ -302,6 +497,16 @@ public sealed class WasapiAudioEngine : IDisposable
             float right = srcChannels > 1
                 ? ReadSampleNormalized(buffer, baseIdx + bytesPerSample, bytesPerSample, isFloat)
                 : left;
+
+            if (srcChannels >= 6)
+            {
+                float center = ReadSampleNormalized(buffer, baseIdx + 2 * bytesPerSample, bytesPerSample, isFloat);
+                float sl = ReadSampleNormalized(buffer, baseIdx + 4 * bytesPerSample, bytesPerSample, isFloat);
+                float sr = ReadSampleNormalized(buffer, baseIdx + 5 * bytesPerSample, bytesPerSample, isFloat);
+                left = Math.Clamp(left + 0.707f * center + 0.5f * sl, -1f, 1f);
+                right = Math.Clamp(right + 0.707f * center + 0.5f * sr, -1f, 1f);
+            }
+
             stereo[f * 2] = left;
             stereo[f * 2 + 1] = right;
         }
@@ -362,6 +567,10 @@ public sealed class WasapiAudioEngine : IDisposable
     {
         lock (_captureLock)
         {
+            if (RouteAudioToPhoneOutput)
+            {
+                RestorePhysicalOutputLocked(targetDeviceId: null);
+            }
             StopCaptureLocked();
             StopSpeakerPlaybackLocked();
             UnhookVolumeLocked();

@@ -133,7 +133,7 @@
                 </StackPanel>
             </Border>
 
-            <!-- Right Column: WASAPI Output & Volume Control -->
+            <!-- Right Column: WASAPI Output, Virtual Phone Routing & Volume Control -->
             <Border Grid.Column="2"
                     Background="{StaticResource ObsidianPanelBrush}"
                     BorderBrush="{StaticResource HairlineBorderBrush}"
@@ -141,18 +141,70 @@
                     CornerRadius="16"
                     Padding="22">
                 <StackPanel VerticalAlignment="Center">
-                    <TextBlock Text="WINDOWS OUTPUT ENDPOINT (LOOPBACK &amp; SPEAKER)"
-                               FontFamily="Consolas"
-                               FontSize="10"
-                               Foreground="{StaticResource AshSilverBrush}"
-                               Margin="0,0,0,8" />
+                    <Grid Margin="0,0,0,8">
+                        <TextBlock Text="WINDOWS OUTPUT ENDPOINT (PC / PHONE)"
+                                   FontFamily="Consolas"
+                                   FontSize="10"
+                                   Foreground="{StaticResource AshSilverBrush}"
+                                   VerticalAlignment="Center" />
+                        <Button x:Name="RefreshDevicesButton"
+                                Content="Refresh"
+                                Click="OnRefreshDevicesClick"
+                                HorizontalAlignment="Right"
+                                Background="#16161B"
+                                Foreground="{StaticResource BrushedSilverBrush}"
+                                BorderBrush="{StaticResource HairlineBorderBrush}"
+                                FontFamily="Consolas"
+                                FontSize="10"
+                                Padding="10,3"
+                                Cursor="Hand" />
+                    </Grid>
 
                     <ComboBox x:Name="DeviceComboBox"
-                              Height="40"
+                              Height="38"
                               SelectionChanged="OnDeviceSelectionChanged"
-                              Margin="0,0,0,22" />
+                              Margin="0,0,0,12" />
 
-                    <Grid Margin="0,0,0,8">
+                    <!-- Virtual Phone Speaker Silence Banner -->
+                    <Border Background="#000000"
+                            BorderBrush="{StaticResource HairlineBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="12"
+                            Margin="0,0,0,16">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                <TextBlock x:Name="VirtualDriverTitleText"
+                                           Text="VIRTUAL PHONE SPEAKER"
+                                           FontFamily="Consolas"
+                                           FontSize="10"
+                                           Foreground="{StaticResource AshSilverBrush}" />
+                                <TextBlock x:Name="VirtualDriverStatusText"
+                                           Text="Checking virtual audio driver..."
+                                           FontSize="11"
+                                           TextWrapping="Wrap"
+                                           Foreground="{StaticResource BrushedSilverBrush}"
+                                           Margin="0,3,0,0" />
+                            </StackPanel>
+                            <Button x:Name="InstallVirtualDriverButton"
+                                    Grid.Column="1"
+                                    Content="Get VB-Cable"
+                                    Click="OnInstallVirtualDriverClick"
+                                    Background="#16161B"
+                                    Foreground="{StaticResource PureWhiteBrush}"
+                                    BorderBrush="{StaticResource HairlineBorderBrush}"
+                                    FontSize="11"
+                                    Padding="12,6"
+                                    VerticalAlignment="Center"
+                                    Cursor="Hand" />
+                        </Grid>
+                    </Border>
+
+                    <Grid Margin="0,0,0,6">
                         <TextBlock Text="MASTER VOLUME"
                                    FontFamily="Consolas"
                                    FontSize="10"
@@ -172,16 +224,16 @@
                             SmallChange="0.01"
                             LargeChange="0.1"
                             ValueChanged="OnVolumeSliderChanged"
-                            Margin="0,0,0,16" />
+                            Margin="0,0,0,12" />
 
                     <Button x:Name="MuteButton"
                             Content="Mute Windows Output"
                             Click="OnMuteClick"
-                            Height="40"
+                            Height="38"
                             Background="#16161B"
                             Foreground="{StaticResource PureWhiteBrush}"
                             BorderBrush="{StaticResource HairlineBorderBrush}"
-                            Margin="0,0,0,24" />
+                            Margin="0,0,0,16" />
 
                     <Border Background="#000000"
                             BorderBrush="{StaticResource HairlineBorderBrush}"
@@ -194,11 +246,12 @@
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0">
-                                <TextBlock Text="FORMAT"
+                                <TextBlock Text="STREAM TELEMETRY"
                                            FontFamily="Consolas"
                                            FontSize="10"
                                            Foreground="{StaticResource AshSilverBrush}" />
-                                <TextBlock Text="48 kHz • 16-bit PCM"
+                                <TextBlock x:Name="TelemetryStatsText"
+                                           Text="UDP :49202 • 0 PKTS"
                                            FontFamily="Consolas"
                                            FontSize="12"
                                            Foreground="{StaticResource BrushedSilverBrush}"

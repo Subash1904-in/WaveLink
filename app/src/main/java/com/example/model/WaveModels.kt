@@ -1,6 +1,8 @@
 package com.example.model
 
-import android.net.Uri
+import java.net.URI
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 
 enum class TransportMode(val label: String) {
     WIFI("Wi-Fi"),
@@ -50,7 +52,8 @@ data class BluetoothDeviceItem(
 data class WindowsAudioDevice(
     val id: String,
     val name: String,
-    val isDefault: Boolean
+    val isDefault: Boolean,
+    val isPhoneEndpoint: Boolean = false
 )
 
 data class WindowsAudioState(
@@ -58,6 +61,8 @@ data class WindowsAudioState(
     val isMuted: Boolean = false,
     val activeDeviceId: String = "",
     val activeDeviceName: String = "Default Output",
+    val hasVirtualDriver: Boolean = false,
+    val phoneOutputActive: Boolean = false,
     val devices: List<WindowsAudioDevice> = emptyList()
 )
 
@@ -68,7 +73,9 @@ data class StreamTelemetry(
     val packetLossPercent: Float = 0f,
     val amplitude: Float = 0f,
     val sampleRateHz: Int = 48000,
-    val bitrateKbps: Int = 1536
+    val bitrateKbps: Int = 1536,
+    val protocolLabel: String = "UDP",
+    val packetsTransferred: Long = 0L
 ) {
     val totalEstimatedLatencyMs: Int
         get() = ((networkRttMs / 2f) + bufferFillMs).toInt().coerceAtLeast(0)
@@ -99,12 +106,21 @@ data class QrPairingPayload(
             val trimmed = raw.trim()
             if (!trimmed.startsWith("wavelink://", ignoreCase = true)) return null
             return try {
-                val uri = Uri.parse(trimmed)
-                val ip = uri.getQueryParameter("ip")?.takeIf { it.isNotBlank() } ?: return null
-                val ctrl = uri.getQueryParameter("ctrl")?.toIntOrNull() ?: 49201
-                val audio = uri.getQueryParameter("audio")?.toIntOrNull() ?: 49202
-                val pin = uri.getQueryParameter("pin")?.takeIf { it.isNotBlank() } ?: ""
-                val name = uri.getQueryParameter("name")?.takeIf { it.isNotBlank() } ?: ip
+                val uri = URI(trimmed)
+                val params = (uri.rawQuery ?: "").split('&')
+                    .mapNotNull { pair ->
+                        val idx = pair.indexOf('=')
+                        if (idx <= 0) return@mapNotNull null
+                        val key = URLDecoder.decode(pair.substring(0, idx), StandardCharsets.UTF_8.name())
+                        val value = URLDecoder.decode(pair.substring(idx + 1), StandardCharsets.UTF_8.name())
+                        key to value
+                    }
+                    .toMap()
+                val ip = params["ip"]?.takeIf { it.isNotBlank() } ?: return null
+                val ctrl = params["ctrl"]?.toIntOrNull() ?: 49201
+                val audio = params["audio"]?.toIntOrNull() ?: 49202
+                val pin = params["pin"]?.takeIf { it.isNotBlank() } ?: ""
+                val name = params["name"]?.takeIf { it.isNotBlank() } ?: ip
                 QrPairingPayload(
                     ip = ip,
                     controlPort = ctrl,

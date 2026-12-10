@@ -14,10 +14,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.io.OutputStreamWriter
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketTimeoutException
 import kotlin.math.roundToInt
 
@@ -43,9 +49,19 @@ class LowLatencyAudioEngine(private val context: Context) {
     @Volatile
     private var running = false
 
+    @Volatile
+    var receivedPackets: Long = 0L
+        private set
+
+    @Volatile
+    var activeProtocolLabel: String = "UDP"
+        private set
+
     private var udpSocket: DatagramSocket? = null
+    private var tcpAudioSocket: Socket? = null
     private var remoteAddrCache: InetAddress? = null
     private var receiveJob: Job? = null
+    private var tcpFallbackJob: Job? = null
     private var playbackJob: Job? = null
     private var punchJob: Job? = null
 
@@ -56,9 +72,10 @@ class LowLatencyAudioEngine(private val context: Context) {
         jitterBuffer.targetBufferMs = preset.targetMs
     }
 
-    fun prepareSocket(): Int {
-        if (udpSocket != null && !udpSocket!!.isClosed) {
-            return udpSocket!!.localPort
+    suspend fun prepareSocket(): Int = withContext(Dispatchers.IO) {
+        val existing = udpSocket
+        if (existing != null && !existing.isClosed) {
+            return@withContext existing.localPort
         }
         val socket = DatagramSocket(null).apply {
             reuseAddress = true
@@ -67,18 +84,23 @@ class LowLatencyAudioEngine(private val context: Context) {
             bind(InetSocketAddress(0))
         }
         udpSocket = socket
-        return socket.localPort
+        socket.localPort
     }
 
-    fun startWifiReceive(
+    suspend fun startWifiReceive(
         scope: CoroutineScope,
         remoteIp: String,
         remoteAudioPort: Int,
-        preset: LatencyPreset
+        remoteTcpAudioPort: Int,
+        pin: String,
+        preset: LatencyPreset,
+        onFallbackToTcp: suspend () -> Unit
     ) {
         stopAudioLoopsOnly()
         jitterBuffer.reset()
         jitterBuffer.targetBufferMs = preset.targetMs
+        receivedPackets = 0L
+        activeProtocolLabel = "UDP"
         prepareSocket()
         running = true
 
@@ -93,7 +115,7 @@ class LowLatencyAudioEngine(private val context: Context) {
                     socket.send(DatagramPacket(punchPayload, punchPayload.size, addr, remoteAudioPort))
                 } catch (_: Exception) {
                 }
-                delay(2000)
+                delay(1500)
             }
         }
 
@@ -106,6 +128,7 @@ class LowLatencyAudioEngine(private val context: Context) {
                     socket.receive(packet)
                     val decoded = JitterRingBuffer.parsePacket(packet.data, packet.length)
                     if (decoded != null) {
+                        receivedPackets++
                         jitterBuffer.offer(decoded)
                     }
                 } catch (_: SocketTimeoutException) {
@@ -115,16 +138,75 @@ class LowLatencyAudioEngine(private val context: Context) {
             }
         }
 
+        // Watchdog: if no UDP packets arrive within 1.4s (e.g., Windows Firewall / router blocks UDP),
+        // seamlessly fall back to TCP audio stream on remoteTcpAudioPort.
+        tcpFallbackJob = scope.launch(Dispatchers.IO) {
+            delay(1400)
+            if (!isActive || !running || receivedPackets > 0L) return@launch
+
+            var tcpSock: Socket? = null
+            try {
+                tcpSock = Socket().apply {
+                    tcpNoDelay = true
+                    receiveBufferSize = 128 * 1024
+                    soTimeout = 4000
+                    connect(InetSocketAddress(remoteIp, remoteTcpAudioPort), 3500)
+                }
+                tcpAudioSocket = tcpSock
+                val out = OutputStreamWriter(tcpSock.getOutputStream(), Charsets.UTF_8)
+                val handshake = JSONObject().apply {
+                    put("pin", pin)
+                    put("direction", "PC_TO_PHONE")
+                }.toString()
+                out.write(handshake)
+                out.write("\n")
+                out.flush()
+
+                activeProtocolLabel = "TCP"
+                onFallbackToTcp()
+
+                val input = DataInputStream(BufferedInputStream(tcpSock.getInputStream(), 32 * 1024))
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                while (isActive && running) {
+                    val frameLen = try {
+                        input.readInt()
+                    } catch (_: SocketTimeoutException) {
+                        continue
+                    }
+                    if (frameLen <= 0 || frameLen > 65536) break
+                    val buf = ByteArray(frameLen)
+                    input.readFully(buf)
+                    val decoded = JitterRingBuffer.parsePacket(buf, buf.size)
+                    if (decoded != null) {
+                        receivedPackets++
+                        jitterBuffer.offer(decoded)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    tcpSock?.close()
+                } catch (_: Exception) {
+                }
+                if (tcpAudioSocket === tcpSock) {
+                    tcpAudioSocket = null
+                }
+            }
+        }
+
         startPlaybackLoop(scope)
     }
 
     fun startExternalReceive(
         scope: CoroutineScope,
-        preset: LatencyPreset
+        preset: LatencyPreset,
+        protocolLabel: String = "BT"
     ) {
         stopAudioLoopsOnly()
         jitterBuffer.reset()
         jitterBuffer.targetBufferMs = preset.targetMs
+        receivedPackets = 0L
+        activeProtocolLabel = protocolLabel
         running = true
         startPlaybackLoop(scope)
     }
@@ -132,20 +214,23 @@ class LowLatencyAudioEngine(private val context: Context) {
     fun feedExternalPacket(data: ByteArray, length: Int = data.size) {
         if (!running) return
         val decoded = JitterRingBuffer.parsePacket(data, length) ?: return
+        receivedPackets++
         jitterBuffer.offer(decoded)
     }
 
-    fun prepareOutboundUdp(remoteIp: String) {
+    suspend fun prepareOutboundUdp(remoteIp: String) = withContext(Dispatchers.IO) {
         prepareSocket()
         remoteAddrCache = runCatching { InetAddress.getByName(remoteIp) }.getOrNull()
     }
 
-    fun sendOutboundUdpPacket(packet: ByteArray, remoteIp: String, remoteAudioPort: Int) {
-        try {
-            val socket = udpSocket ?: return
-            val addr = remoteAddrCache ?: InetAddress.getByName(remoteIp).also { remoteAddrCache = it }
-            socket.send(DatagramPacket(packet, packet.size, addr, remoteAudioPort))
-        } catch (_: Exception) {
+    suspend fun sendOutboundUdpPacket(packet: ByteArray, remoteIp: String, remoteAudioPort: Int) {
+        withContext(Dispatchers.IO) {
+            try {
+                val socket = udpSocket ?: return@withContext
+                val addr = remoteAddrCache ?: InetAddress.getByName(remoteIp).also { remoteAddrCache = it }
+                socket.send(DatagramPacket(packet, packet.size, addr, remoteAudioPort))
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -201,10 +286,18 @@ class LowLatencyAudioEngine(private val context: Context) {
         running = false
         punchJob?.cancel()
         receiveJob?.cancel()
+        tcpFallbackJob?.cancel()
         playbackJob?.cancel()
         punchJob = null
         receiveJob = null
+        tcpFallbackJob = null
         playbackJob = null
+        try {
+            tcpAudioSocket?.close()
+        } catch (_: Exception) {
+        } finally {
+            tcpAudioSocket = null
+        }
     }
 
     private fun createLowLatencyTrack(): AudioTrack? {
@@ -230,18 +323,29 @@ class LowLatencyAudioEngine(private val context: Context) {
             .setEncoding(encoding)
             .build()
 
-        val builder = AudioTrack.Builder()
-            .setAudioAttributes(attrs)
-            .setAudioFormat(format)
-            .setBufferSizeInBytes(optimalBytes)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            val lowLatency = runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(optimalBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .build()
+            }.getOrNull()
+            if (lowLatency != null && lowLatency.state == AudioTrack.STATE_INITIALIZED) {
+                return lowLatency
+            }
+            lowLatency?.release()
         }
 
         return try {
-            builder.build()
+            AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(optimalBytes * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
         } catch (_: Exception) {
             null
         }

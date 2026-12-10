@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Speaker
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -66,7 +67,7 @@ fun DeviceSwitcherSheet(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "Select WASAPI capture & volume endpoint",
+                        text = "Route Windows audio to Phone or PC speakers",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -122,7 +123,11 @@ fun DeviceSwitcherSheet(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Speaker,
+                                    imageVector = if (device.isPhoneEndpoint) {
+                                        Icons.Rounded.Smartphone
+                                    } else {
+                                        Icons.Rounded.Speaker
+                                    },
                                     contentDescription = null,
                                     tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
                                 )
@@ -133,12 +138,21 @@ fun DeviceSwitcherSheet(
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.primary
                                     )
-                                    if (device.isDefault) {
-                                        Text(
-                                            text = "WINDOWS DEFAULT",
-                                            style = WaveTelemetryText.MicroLabel,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
+                                    when {
+                                        device.isPhoneEndpoint -> {
+                                            Text(
+                                                text = "WAVELINK WI-FI PHONE OUTPUT",
+                                                style = WaveTelemetryText.MicroLabel,
+                                                color = MaterialTheme.colorScheme.secondary
+                                            )
+                                        }
+                                        device.isDefault -> {
+                                            Text(
+                                                text = "WINDOWS DEFAULT",
+                                                style = WaveTelemetryText.MicroLabel,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                     }
                                 }
                             }

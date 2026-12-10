@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using QRCoder;
 using WaveLink.Desktop.Audio;
 using WaveLink.Desktop.Network;
@@ -14,6 +16,7 @@ public partial class MainWindow : Window
     private readonly WasapiAudioEngine _audioEngine;
     private readonly WaveProtocolServer _wifiServer;
     private readonly BluetoothRfcommServer _bluetoothServer;
+    private readonly DispatcherTimer _statsTimer;
     private bool _suppressUiEvents;
     private List<AudioEndpointInfo> _devices = new();
 
@@ -30,20 +33,33 @@ public partial class MainWindow : Window
         );
 
         _audioEngine.VolumeChanged += OnEngineVolumeChanged;
+        _audioEngine.DevicesChanged += OnEngineDevicesChanged;
         _wifiServer.ClientConnectionChanged += OnClientConnectionChanged;
         _wifiServer.StreamingDirectionChanged += OnStreamingDirectionChanged;
         _bluetoothServer.ClientConnectionChanged += OnClientConnectionChanged;
         _bluetoothServer.StreamingDirectionChanged += OnStreamingDirectionChanged;
 
         RefreshDevices();
+        RefreshVirtualDriverUi();
         SyncVolumeUi(_audioEngine.GetMasterVolume(), _audioEngine.GetMuted());
         RefreshPairingUi();
 
         _wifiServer.Start();
         _ = StartBluetoothAsync();
 
+        _statsTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(350)
+        };
+        _statsTimer.Tick += (_, _) =>
+        {
+            TelemetryStatsText.Text = $"{_wifiServer.ActiveAudioTransportLabel} • {_audioEngine.PacketsEmitted:N0} PKTS";
+        };
+        _statsTimer.Start();
+
         Closed += (_, _) =>
         {
+            _statsTimer.Stop();
             _bluetoothServer.Dispose();
             _wifiServer.Dispose();
             _audioEngine.Dispose();
@@ -62,6 +78,16 @@ public partial class MainWindow : Window
         });
     }
 
+    private void OnEngineDevicesChanged()
+    {
+        Dispatcher.Invoke(() =>
+        {
+            RefreshDevices();
+            RefreshVirtualDriverUi();
+            SyncVolumeUi(_audioEngine.GetMasterVolume(), _audioEngine.GetMuted());
+        });
+    }
+
     private void RefreshDevices()
     {
         _suppressUiEvents = true;
@@ -75,6 +101,25 @@ public partial class MainWindow : Window
         finally
         {
             _suppressUiEvents = false;
+        }
+    }
+
+    private void RefreshVirtualDriverUi()
+    {
+        _audioEngine.RefreshVirtualDriver();
+        if (_audioEngine.HasVirtualDriver)
+        {
+            VirtualDriverTitleText.Text = "PC SPEAKER SILENCING READY";
+            VirtualDriverStatusText.Text = _audioEngine.RouteAudioToPhoneOutput
+                ? $"Routing silently via {_audioEngine.VirtualDriverName} (PC speakers silent)"
+                : $"Virtual endpoint detected: {_audioEngine.VirtualDriverName}";
+            InstallVirtualDriverButton.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            VirtualDriverTitleText.Text = "VIRTUAL PHONE SPEAKER NOT FOUND";
+            VirtualDriverStatusText.Text = "Install VB-Cable to list a silent phone device in Windows Sound & silence PC speakers while streaming.";
+            InstallVirtualDriverButton.Visibility = Visibility.Visible;
         }
     }
 
@@ -134,6 +179,8 @@ public partial class MainWindow : Window
                 StatusLabel.Text = $"PAIRED • {clientName.ToUpperInvariant()}";
                 StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xC8, 0xCC, 0xD4));
             }
+            RefreshDevices();
+            RefreshVirtualDriverUi();
         });
     }
 
@@ -159,6 +206,8 @@ public partial class MainWindow : Window
                     DirectionText.Text = "STANDBY (WI-FI / BT)";
                     break;
             }
+            RefreshDevices();
+            RefreshVirtualDriverUi();
         });
     }
 
@@ -166,6 +215,36 @@ public partial class MainWindow : Window
     {
         _wifiServer.RegeneratePin();
         RefreshPairingUi();
+    }
+
+    private async void OnRefreshDevicesClick(object sender, RoutedEventArgs e)
+    {
+        RefreshDevices();
+        RefreshVirtualDriverUi();
+        await _wifiServer.BroadcastStateAsync();
+        await _bluetoothServer.BroadcastStateAsync();
+    }
+
+    private void OnInstallVirtualDriverClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("cmd.exe", "/c winget install -e --id VB-Audio.VBCABLE && pause")
+            {
+                UseShellExecute = true
+            };
+            Process.Start(psi);
+        }
+        catch
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("https://vb-audio.com/Cable/") { UseShellExecute = true });
+            }
+            catch
+            {
+            }
+        }
     }
 
     private void OnVolumeSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -191,6 +270,7 @@ public partial class MainWindow : Window
         if (idx >= 0 && idx < _devices.Count)
         {
             _audioEngine.SelectDevice(_devices[idx].Id);
+            RefreshVirtualDriverUi();
             SyncVolumeUi(_audioEngine.GetMasterVolume(), _audioEngine.GetMuted());
             await _wifiServer.BroadcastStateAsync();
             await _bluetoothServer.BroadcastStateAsync();

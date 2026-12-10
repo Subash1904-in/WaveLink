@@ -27,6 +27,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -237,18 +238,23 @@ class BluetoothTransportClient(private val context: Context) {
 
     suspend fun sendAudioPacket(packet: ByteArray) {
         if (!_isConnected.value) return
-        writeMutex.withLock {
-            try {
-                val out = dataOut ?: return
-                WavePacketCodec.writeRfcommFrame(out, WavePacketCodec.RFCOMM_FRAME_AUDIO, packet)
-            } catch (_: Exception) {
+        withContext(Dispatchers.IO) {
+            writeMutex.withLock {
+                try {
+                    val out = dataOut ?: return@withLock
+                    WavePacketCodec.writeRfcommFrame(out, WavePacketCodec.RFCOMM_FRAME_AUDIO, packet)
+                } catch (_: Exception) {
+                }
             }
         }
     }
 
     suspend fun sendControlJson(json: JSONObject) {
-        writeMutex.withLock {
-            writeFrameLocked(WavePacketCodec.RFCOMM_FRAME_CONTROL, json.toString().toByteArray(Charsets.UTF_8))
+        val bytes = json.toString().toByteArray(Charsets.UTF_8)
+        withContext(Dispatchers.IO) {
+            writeMutex.withLock {
+                writeFrameLocked(WavePacketCodec.RFCOMM_FRAME_CONTROL, bytes)
+            }
         }
     }
 

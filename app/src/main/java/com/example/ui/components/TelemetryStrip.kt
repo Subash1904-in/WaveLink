@@ -54,9 +54,9 @@ fun TelemetryStrip(
             )
             VerticalHairline()
             TelemetryCell(
-                label = "JITTER",
-                value = if (isStreaming) String.format(Locale.US, "%.1f ms", telemetry.jitterMs) else "— ms",
-                highlight = false
+                label = "PACKETS",
+                value = if (isStreaming) "${telemetry.packetsTransferred}" else "0",
+                highlight = isStreaming && telemetry.packetsTransferred > 0
             )
             VerticalHairline()
             TelemetryCell(
@@ -67,7 +67,11 @@ fun TelemetryStrip(
             VerticalHairline()
             TelemetryCell(
                 label = "LINK",
-                value = transportMode.label.uppercase(),
+                value = if (isStreaming && transportMode == TransportMode.WIFI) {
+                    "WIFI ${telemetry.protocolLabel}"
+                } else {
+                    transportMode.label.uppercase()
+                },
                 highlight = false
             )
         } else {
@@ -84,9 +88,9 @@ fun TelemetryStrip(
             )
             VerticalHairline()
             TelemetryCell(
-                label = "RTT",
-                value = if (isStreaming) String.format(Locale.US, "%.0f ms", telemetry.networkRttMs) else "— ms",
-                highlight = isStreaming
+                label = "PACKETS",
+                value = if (isStreaming) "${telemetry.packetsTransferred}" else "0",
+                highlight = isStreaming && telemetry.packetsTransferred > 0
             )
             VerticalHairline()
             TelemetryCell(

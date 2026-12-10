@@ -81,6 +81,8 @@ class WaveSessionManager private constructor(private val appContext: Context) {
 
     private var activeHost: DiscoveredHost? = null
     private var activePin: String = ""
+    private var activeAudioTcpPort: Int = 49203
+    private var outboundPacketsSent: Long = 0L
     private var telemetryJob: Job? = null
 
     private var pendingProjectionResultCode: Int? = null
@@ -157,6 +159,7 @@ class WaveSessionManager private constructor(private val appContext: Context) {
     ) {
         activeHost = host
         activePin = pin
+        activeAudioTcpPort = host.controlPort + 2
         if (projectionResultCode != null && projectionData != null) {
             pendingProjectionResultCode = projectionResultCode
             pendingProjectionData = projectionData
@@ -169,6 +172,7 @@ class WaveSessionManager private constructor(private val appContext: Context) {
                     is ControlEvent.Authenticated -> {
                         val updatedHost = host.copy(name = event.hostName, isSaved = true)
                         activeHost = updatedHost
+                        activeAudioTcpPort = event.audioTcpPort
                         _windowsState.value = event.audioState
                         preferences.savePairedHost(updatedHost, pin)
                         discovery.stopDiscovery()
@@ -216,14 +220,16 @@ class WaveSessionManager private constructor(private val appContext: Context) {
                 }
             )
         } else {
-            val localUdpPort = audioEngine.prepareSocket()
-            wifiControl.connect(
-                scope = scope,
-                host = host,
-                pin = pin,
-                localUdpPort = localUdpPort,
-                onEvent = handleControlEvent
-            )
+            scope.launch {
+                val localUdpPort = audioEngine.prepareSocket()
+                wifiControl.connect(
+                    scope = scope,
+                    host = host,
+                    pin = pin,
+                    localUdpPort = localUdpPort,
+                    onEvent = handleControlEvent
+                )
+            }
         }
     }
 
@@ -258,7 +264,7 @@ class WaveSessionManager private constructor(private val appContext: Context) {
 
         if (direction == StreamDirection.PC_TO_PHONE) {
             if (host.transport == TransportMode.BLUETOOTH) {
-                audioEngine.startExternalReceive(scope, _latencyPreset.value)
+                audioEngine.startExternalReceive(scope, _latencyPreset.value, protocolLabel = "BT")
                 bluetooth.sendStartStream(StreamDirection.PC_TO_PHONE)
             } else {
                 val port = audioEngine.prepareSocket()
@@ -266,7 +272,12 @@ class WaveSessionManager private constructor(private val appContext: Context) {
                     scope = scope,
                     remoteIp = host.ipAddress,
                     remoteAudioPort = host.audioPort,
-                    preset = _latencyPreset.value
+                    remoteTcpAudioPort = activeAudioTcpPort,
+                    pin = activePin,
+                    preset = _latencyPreset.value,
+                    onFallbackToTcp = {
+                        wifiControl.sendAudioTransportMode("TCP")
+                    }
                 )
                 wifiControl.sendStartStream(port, StreamDirection.PC_TO_PHONE)
             }
@@ -280,6 +291,7 @@ class WaveSessionManager private constructor(private val appContext: Context) {
             )
         } else {
             // PHONE_TO_PC
+            outboundPacketsSent = 0L
             if (host.transport == TransportMode.WIFI) {
                 val port = audioEngine.prepareSocket()
                 audioEngine.prepareOutboundUdp(host.ipAddress)
@@ -339,6 +351,7 @@ class WaveSessionManager private constructor(private val appContext: Context) {
             source = source,
             mediaProjection = projection,
             onPacketReady = { packet ->
+                outboundPacketsSent++
                 if (host.transport == TransportMode.BLUETOOTH) {
                     bluetooth.sendAudioPacket(packet)
                 } else {
@@ -432,7 +445,8 @@ class WaveSessionManager private constructor(private val appContext: Context) {
         if (device != null) {
             _windowsState.value = _windowsState.value.copy(
                 activeDeviceId = device.id,
-                activeDeviceName = device.name
+                activeDeviceName = device.name,
+                phoneOutputActive = device.isPhoneEndpoint
             )
         }
         scope.launch {
@@ -454,14 +468,19 @@ class WaveSessionManager private constructor(private val appContext: Context) {
                         bufferFillMs = stats.bufferFillMs,
                         jitterMs = stats.jitterMs,
                         packetLossPercent = stats.packetLossPercent,
-                        amplitude = stats.amplitude
+                        amplitude = stats.amplitude,
+                        protocolLabel = audioEngine.activeProtocolLabel,
+                        packetsTransferred = audioEngine.receivedPackets
                     )
                 } else {
+                    val transportLabel = if (activeHost?.transport == TransportMode.BLUETOOTH) "BT" else "UDP"
                     _telemetry.value = _telemetry.value.copy(
                         bufferFillMs = 5f,
                         jitterMs = 0f,
                         packetLossPercent = 0f,
-                        amplitude = phoneCapture.latestAmplitude
+                        amplitude = phoneCapture.latestAmplitude,
+                        protocolLabel = transportLabel,
+                        packetsTransferred = outboundPacketsSent
                     )
                 }
                 delay(80)
@@ -476,7 +495,8 @@ class WaveSessionManager private constructor(private val appContext: Context) {
         audioEngine.stop()
         _telemetry.value = _telemetry.value.copy(
             bufferFillMs = 0f,
-            amplitude = 0f
+            amplitude = 0f,
+            packetsTransferred = 0L
         )
         val stopIntent = Intent(appContext, AudioStreamService::class.java).apply {
             action = AudioStreamService.ACTION_STOP
